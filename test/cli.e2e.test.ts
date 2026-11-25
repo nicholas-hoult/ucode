@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { FAKE_KEY, findJsonl, makeEnv, runCli, walkFiles, type TestEnv } from './helpers.ts';
+import { FAKE_KEY, findJsonl, makeEnv, ROOT, runCli, walkFiles, type TestEnv } from './helpers.ts';
 import { startMockServer, type MockServer } from './mock-server.ts';
 
 let mock: MockServer;
@@ -82,9 +82,19 @@ describe('-p 非交互', () => {
 
 describe('交互模式', () => {
   it('读取多行输入;审批回答 y 后工具执行;/exit 退出', async () => {
-    const r = await runCli(t, [], { input: 'TOOL:Bash 干活\ny\n你好\n/exit\n' });
+    const r = await runCli(t, [], { input: 'TOOL:Bash 干活\nd\ny\n你好\n/exit\n' });
     expect(r.code).toBe(0);
-    expect(r.stderr).toContain('允许工具 Bash');
+    // 统一的权限卡片: 工具名、关键入参、选项;d 显示详情
+    expect(r.stderr).toContain('权限请求 · Bash');
+    expect(r.stderr).toContain('touch ucode-mock-touched.txt');
+    expect(r.stderr).toContain('[y] 允许  [n] 拒绝  [a] 本会话总是允许  [d] 查看详情');
+    expect(r.stderr).toContain('说明: touch');
+    // 工具调用折叠行 + 完成行(耗时)
+    expect(r.stderr).toMatch(/▸ Bash\(touch ucode-mock-touched\.txt\)/);
+    expect(r.stderr).toMatch(/✓ \d+(ms|\.\ds)/);
+    // 非 TTY: 无颜色转义、不写历史文件、不输出带模型的状态栏
+    expect(r.stderr + r.stdout).not.toContain('\u001b');
+    expect(fs.existsSync(path.join(t.home, '.config/ucode/history'))).toBe(false);
     expect(fs.existsSync(path.join(t.cwd, 'ucode-mock-touched.txt'))).toBe(true);
     expect(r.stdout).toContain('工具已执行完毕');
     expect(r.stdout).toContain('mock回复:你好');
@@ -96,23 +106,127 @@ describe('交互模式', () => {
     expect(r.stderr).toContain('已拒绝 Bash');
     expect(fs.existsSync(path.join(t.cwd, 'ucode-mock-touched.txt'))).toBe(false);
   });
+  it('多行输入(反斜杠续行与三引号块);块内的 /help 不被当作命令', async () => {
+    const r = await runCli(t, [], { input: '第一行 \\\n第二行\n\"\"\"\n块内第一行\n/help 不是命令\n\"\"\"\n/exit\n' });
+    expect(r.code).toBe(0);
+    const bodies = mock.requests.filter((q) => q.path.endsWith('/v1/messages')).map((q) => JSON.stringify(q.body.messages));
+    expect(bodies.some((b) => b.includes('第一行\\n第二行'))).toBe(true);
+    expect(bodies.some((b) => b.includes('块内第一行\\n/help 不是命令'))).toBe(true);
+    expect(r.stderr).not.toContain('斜杠命令');
+  });
+});
+
+describe('斜杠命令', () => {
+  it('/help /model /cost /key /未知 /歧义 /前缀 /sessions /clear', async () => {
+    const input = ['/help', '/model', '/model my-model', '/cost', '/key', '/zzzz', '/hlep', '/c', '/he', '你好', '/cost', '/clear', '/cost', '/sessions', '/exit', ''].join('\n');
+    const r = await runCli(t, [], { input });
+    expect(r.code).toBe(0);
+    const e = r.stderr;
+    expect(e).toContain('斜杠命令(可只输入唯一前缀');
+    expect(e).toContain('当前模型:');
+    expect(e).toContain('之后的轮次将使用模型 my-model');
+    expect(e).toContain('本会话还没有花费记录');
+    expect(e).toContain('已登录: key ****1234');
+    expect(e).not.toContain(FAKE_KEY);
+    expect(e).toMatch(/未知命令 \/zzzz/);
+    expect(e).toMatch(/未知命令 \/hlep,你是不是想输入: \/help/);
+    expect(e).toMatch(/\/c 有多个匹配: \/clear \/compact \/cost/);
+    expect(e).toMatch(/本会话累计 \$0\.0\d+/);
+    expect(e).toContain('已开启新会话');
+    expect(r.stdout).toContain('mock回复:你好');
+    // /model 之后的请求使用新模型
+    expect(mock.requests.filter((q) => q.path.endsWith('/v1/messages')).some((q) => q.body.model === 'my-model')).toBe(true);
+    // 命令不会作为提示发给模型
+    expect(JSON.stringify(mock.requests.map((q) => q.body))).not.toContain('/zzzz');
+    // 退出后锁全部释放
+    expect(fs.readdirSync(path.join(t.home, '.config/ucode/locks'))).toEqual([]);
+  });
+
+  it('/resume 选择器(按项目分组、[当前] 标记、编号选择)切回旧会话;/compact', async () => {
+    const a = sidFrom((await runCli(t, ['-p', '旧会话内容'])).stderr);
+    mock.requests.length = 0;
+    const r = await runCli(t, [], { input: '/compact\n新会话第一句\n/resume\n2\n你还记得吗\n/resume nonexist\n/compact\n/exit\n' });
+    expect(r.code).toBe(0);
+    const e = r.stderr;
+    expect(e).toContain('当前会话还没有内容,无需压缩');
+    expect(e).toContain(`${t.cwd}  (当前目录)`);
+    expect(e).toMatch(/\[1\] [0-9a-f-]{36}  刚刚  新会话第一句  \[当前\]/);
+    expect(e).toMatch(new RegExp(`\\[2\\] ${a}  .*旧会话内容`));
+    expect(e).toContain(`已切换到会话 ${a.slice(0, 8)}`);
+    expect(e).toContain('找不到会话 nonexist');
+    // 切回后历史被带上
+    const last = mock.requests.filter((q) => q.path.endsWith('/v1/messages') && /你还记得吗/.test(JSON.stringify(q.body.messages))).at(-1)!;
+    expect(JSON.stringify(last.body.messages)).toContain('旧会话内容');
+    // /compact: 要么看到「已压缩上下文」,要么明确提示未执行,绝不静默
+    expect(/已压缩上下文|可能未执行压缩/.test(e)).toBe(true);
+    expect(fs.readdirSync(path.join(t.home, '.config/ucode/locks'))).toEqual([]);
+  });
+});
+
+describe('中断', () => {
+  it('-p 运行中收到 SIGINT: 优雅中断,退出码 130,锁释放,元数据更新', async () => {
+    const child = spawn(process.execPath, [path.join(ROOT, 'bin/ucode.mjs'), '-p', 'SLOW 请慢慢回答'], { cwd: t.cwd, env: { ...t.env }, stdio: ['pipe', 'pipe', 'pipe'] });
+    let out = '', err = '';
+    child.stdout.on('data', (d) => (out += d));
+    child.stderr.on('data', (d) => (err += d));
+    const exited = new Promise<number | null>((res) => child.on('close', (c) => res(c)));
+    const t0 = Date.now();
+    while (!out.includes('慢速开始') && Date.now() - t0 < 40_000) await new Promise((r) => setTimeout(r, 100));
+    expect(out).toContain('慢速开始');
+    child.kill('SIGINT');
+    const code = await exited;
+    expect(code).toBe(130);
+    expect(err).toContain('已中断');
+    const id = sidFrom(err);
+    expect(id).toBeTruthy();
+    expect(fs.readdirSync(path.join(t.home, '.config/ucode/locks'))).toEqual([]);
+    const meta = JSON.parse(fs.readFileSync(path.join(t.home, '.config/ucode/meta', `${id}.json`), 'utf8'));
+    expect(meta.sessionId).toBe(id);
+    expect(typeof meta.lastSeenMtimeMs === 'number' || meta.lastSeenMtimeMs === undefined).toBe(true);
+    // 中断后该会话仍可正常续接(状态一致)
+    const again = await runCli(t, ['-r', id, '-p', '继续', '--active-window', '0']);
+    expect(again.code).toBe(0);
+  });
 });
 
 describe('sessions / resume / continue / fork', () => {
-  it('sessions 按时间倒序,摘要为第一条用户消息前 40 字', async () => {
+  it('sessions 按项目分组: 当前目录的组在最前、相对时间、摘要前 40 字、组内时间倒序', async () => {
     const long = '这是一条很长很长的第一条用户消息,'.repeat(5);
     const a = sidFrom((await runCli(t, ['-p', long])).stderr);
     await new Promise((r) => setTimeout(r, 1100));
     const b = sidFrom((await runCli(t, ['-p', '第二个会话'])).stderr);
+    // 另一个项目目录(在 home 之下,标题应相对 home 显示)
+    const other = path.join(t.home, 'work', 'other');
+    fs.mkdirSync(other, { recursive: true });
+    const c = sidFrom((await runCli({ ...t, cwd: fs.realpathSync(other) }, ['-p', '另一项目'])).stderr);
     const r = await runCli(t, ['sessions']);
+    expect(r.code).toBe(0);
     const lines = r.stdout.trim().split('\n');
-    expect(lines).toHaveLength(2);
-    expect(lines[0]).toContain(b);
-    expect(lines[0]).toContain('第二个会话');
-    expect(lines[1]).toContain(a);
-    expect(lines[1]).toContain(Array.from(long).slice(0, 40).join(''));
-    expect(lines[1]).not.toContain(Array.from(long).slice(0, 41).join(''));
-    expect(lines[1]).toMatch(/\d{4}-\d\d-\d\d \d\d:\d\d:\d\d/);
+    expect(lines[0]).toBe(`${t.cwd}  (当前目录)`);
+    expect(lines[1]).toContain(b);
+    expect(lines[1]).toContain('第二个会话');
+    expect(lines[2]).toContain(a);
+    expect(lines[2]).toContain(Array.from(long).slice(0, 40).join(''));
+    expect(lines[2]).not.toContain(Array.from(long).slice(0, 41).join(''));
+    expect(lines[1]).toMatch(/刚刚|\d+ 分钟前/);
+    expect(lines[3]).toBe('');
+    expect(lines[4]).toBe('~/work/other');
+    expect(lines[5]).toContain(c);
+    // --here 只列当前目录
+    const here = await runCli(t, ['sessions', '--here']);
+    expect(here.stdout).not.toContain(c);
+    // 非 TTY 无颜色
+    expect(r.stdout).not.toContain('\u001b');
+  });
+
+  it('sessions 标记: 锁被存活进程占用', async () => {
+    const id = sidFrom((await runCli(t, ['-p', '被占用的'])).stderr);
+    const sleeper = spawn('sleep', ['60']);
+    try {
+      fs.writeFileSync(path.join(t.home, '.config/ucode/locks', `${id}.lock`), JSON.stringify({ pid: sleeper.pid, startedAt: new Date().toISOString() }));
+      const r = await runCli(t, ['sessions']);
+      expect(r.stdout).toMatch(new RegExp(`${id}.*被占用的.*\\[占用中\\]`));
+    } finally { sleeper.kill(); }
   });
 
   it('sessions 遇到损坏的 JSONL 不报错', async () => {
@@ -140,7 +254,7 @@ describe('sessions / resume / continue / fork', () => {
     expect(JSON.stringify(body.messages)).toContain('记住数字42');
     expect(r.stderr).toMatch(/本轮 \$/);
     expect(JSON.parse(fs.readFileSync(path.join(t.home, '.config/ucode/meta', `${id}.json`), 'utf8')).totalCostUsd).toBeGreaterThan(0.0002);
-    expect((await runCli(t, ['sessions'])).stdout.trim().split('\n')).toHaveLength(1);
+    expect((await runCli(t, ['sessions'])).stdout.trim().split('\n')).toHaveLength(2); // 组标题 + 1 个会话
   });
 
   it('--continue 续接最近一个', async () => {

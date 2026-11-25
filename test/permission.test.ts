@@ -36,7 +36,7 @@ describe('TerminalPermissionPolicy', () => {
     expect((await p.decide(req('Bash'))).allow).toBe(false);
     expect((await p.decide(req('Bash'))).allow).toBe(false);
     expect((await p.decide(req('Bash'))).allow).toBe(false);
-    expect(a.prompts[0]).toContain('[y/N/a(本会话总是)]');
+    expect(a.prompts[0]).toContain('[y/n/a/d]');
   });
 
   it('a = 本会话总是: 之后同一工具不再询问', async () => {

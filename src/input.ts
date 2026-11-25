@@ -1,0 +1,246 @@
+// 输入层: 多行装配、Ctrl+C/Esc 语义(纯逻辑)+ 交互抽象(管道 / TTY 两种实现)。
+import readline from 'node:readline';
+import { completeLine } from './commands.ts';
+import { shouldRecord } from './history.ts';
+
+// ---------- 多行输入 ----------
+
+export type PushResult = { done: false } | { done: true; text: string };
+
+/** 行尾奇数个反斜杠 = 续行;"""  块内原样保留(不解析斜杠命令) */
+export class MultilineAssembler {
+  private buf: string[] = [];
+  private mode: 'none' | 'bs' | 'block' = 'none';
+  /** 最近一次完成的输入是否来自 """ 块 */
+  lastWasBlock = false;
+
+  get continuing(): boolean { return this.mode !== 'none'; }
+
+  push(line: string): PushResult {
+    if (this.mode === 'block') {
+      if (line.trim() === '"""') return this.finish(this.buf.join('\n'), true);
+      this.buf.push(line);
+      return { done: false };
+    }
+    if (this.mode === 'none') {
+      const t = line.trim();
+      if (t.startsWith('"""')) {
+        const rest = t.slice(3);
+        if (rest.length >= 3 && rest.endsWith('"""')) return this.finish(rest.slice(0, -3), true);
+        this.mode = 'block';
+        if (rest.trim() !== '') this.buf.push(rest);
+        return { done: false };
+      }
+    }
+    const trailing = /\\+$/.exec(line)?.[0].length ?? 0;
+    if (trailing % 2 === 1) {
+      this.buf.push(line.slice(0, -1).trimEnd());
+      this.mode = 'bs';
+      return { done: false };
+    }
+    if (this.mode === 'bs') return this.finish([...this.buf, line].join('\n'), false);
+    return this.finish(line, false);
+  }
+
+  private finish(text: string, block: boolean): PushResult {
+    this.buf = [];
+    this.mode = 'none';
+    this.lastWasBlock = block;
+    return { done: true, text };
+  }
+
+  /** EOF 时取出未结束的内容 */
+  flush(): string | undefined {
+    if (this.buf.length === 0) return undefined;
+    const t = this.buf.join('\n');
+    this.buf = [];
+    this.mode = 'none';
+    return t;
+  }
+}
+
+// ---------- 中断语义 ----------
+
+export type CtrlCAction = 'interrupt' | 'exit' | 'clear' | 'hint';
+
+export class InterruptTracker {
+  private lastBusy?: number;
+  private lastIdle?: number;
+  private windowMs: number;
+  constructor(windowMs = 2000) { this.windowMs = windowMs; }
+
+  ctrlC(o: { busy: boolean; hasInput?: boolean; now?: number }): CtrlCAction {
+    const now = o.now ?? Date.now();
+    if (o.busy) {
+      if (this.lastBusy !== undefined && now - this.lastBusy <= this.windowMs) { this.lastBusy = undefined; return 'exit'; }
+      this.lastBusy = now;
+      return 'interrupt';
+    }
+    if (o.hasInput) { this.lastIdle = undefined; return 'clear'; }
+    if (this.lastIdle !== undefined && now - this.lastIdle <= this.windowMs) { this.lastIdle = undefined; return 'exit'; }
+    this.lastIdle = now;
+    return 'hint';
+  }
+
+  esc(o: { busy: boolean }): 'interrupt' | 'none' {
+    return o.busy ? 'interrupt' : 'none';
+  }
+}
+
+// ---------- 交互抽象 ----------
+
+export type InterruptKind = 'esc' | 'ctrlc';
+
+export interface Interaction {
+  /** 读一行(空闲提示符)。null = 输入结束或用户要求退出 */
+  readLine(prompt: string): Promise<string | null>;
+  /** 读一次应答(权限询问)。TTY 为单键;管道为一行。signal 中止时返回 null */
+  readKey(prompt: string, signal?: AbortSignal): Promise<string | null>;
+  /** 一轮开始: 监听 Esc/Ctrl+C。返回结束函数 */
+  beginTurn(onInterrupt: (k: InterruptKind) => void): () => void;
+  close(): void;
+}
+
+type Waiter = (l: string | null) => void;
+
+/** 逐行读取 stdin(兼容管道,EOF 返回 null)。read 可通过 signal 取消 */
+export function createLineReader(input: NodeJS.ReadableStream) {
+  const lines: string[] = [];
+  const waiters: Waiter[] = [];
+  let buf = '';
+  let ended = false;
+  input.setEncoding?.('utf8');
+  input.on('data', (c: string | Buffer) => {
+    buf += c.toString();
+    let i: number;
+    while ((i = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, i).replace(/\r$/, '');
+      buf = buf.slice(i + 1);
+      const w = waiters.shift();
+      if (w) w(line); else lines.push(line);
+    }
+  });
+  input.on('end', () => {
+    ended = true;
+    if (buf) { const w = waiters.shift(); if (w) w(buf); else lines.push(buf); buf = ''; }
+    while (waiters.length) waiters.shift()!(null);
+  });
+  return {
+    read(prompt: string, out: { write(s: string): unknown }, signal?: AbortSignal): Promise<string | null> {
+      out.write(prompt);
+      const l = lines.shift();
+      if (l !== undefined) return Promise.resolve(l);
+      if (ended) return Promise.resolve(null);
+      return new Promise((resolve) => {
+        const w: Waiter = (v) => { signal?.removeEventListener('abort', onAbort); resolve(v); };
+        const onAbort = () => {
+          const i = waiters.indexOf(w);
+          if (i >= 0) waiters.splice(i, 1);
+          resolve(null);
+        };
+        if (signal?.aborted) return resolve(null);
+        signal?.addEventListener('abort', onAbort, { once: true });
+        waiters.push(w);
+      });
+    },
+    close() { (input as any).pause?.(); },
+  };
+}
+
+export class PipeInteraction implements Interaction {
+  private reader;
+  private out: { write(s: string): unknown };
+  constructor(input: NodeJS.ReadableStream, out: { write(s: string): unknown }) {
+    this.out = out;
+    this.reader = createLineReader(input);
+  }
+  readLine(prompt: string) { return this.reader.read(prompt, this.out); }
+  readKey(prompt: string, signal?: AbortSignal) { return this.reader.read(prompt, this.out, signal); }
+  beginTurn() { return () => {}; }
+  close() { this.reader.close(); }
+}
+
+export interface TtyOptions {
+  stdin: NodeJS.ReadStream;
+  out: NodeJS.WriteStream;
+  /** 最新在前 */
+  history: string[];
+  /** 空闲时按 Ctrl+C 的决策(由 InterruptTracker 提供) */
+  idleCtrlC(hasInput: boolean): CtrlCAction;
+  hintText: string;
+}
+
+export class TtyInteraction implements Interaction {
+  private keyWaiter?: (k: string | null) => void;
+  private onInterrupt?: (k: InterruptKind) => void;
+  private o: TtyOptions;
+  constructor(o: TtyOptions) { this.o = o; }
+
+  /** 把已提交的提示加入内存历史(↑ 回溯用) */
+  remember(text: string) { if (shouldRecord(text, this.o.history[0])) this.o.history.unshift(text); }
+
+  readLine(prompt: string): Promise<string | null> {
+    return new Promise((resolve) => {
+      const rl = readline.createInterface({
+        input: this.o.stdin, output: this.o.out, terminal: true,
+        history: [...this.o.history], historySize: 1000, prompt,
+        completer: (line: string) => completeLine(line),
+      });
+      let settled = false;
+      const done = (v: string | null) => { if (settled) return; settled = true; rl.close(); resolve(v); };
+      rl.on('line', (l) => done(l));
+      rl.on('close', () => done(null)); // Ctrl+D
+      rl.on('SIGINT', () => {
+        const act = this.o.idleCtrlC(rl.line.length > 0);
+        if (act === 'exit') { this.o.out.write('\n'); return done(null); }
+        if (act === 'clear') { rl.write(null as any, { ctrl: true, name: 'u' }); return; }
+        this.o.out.write(`\n${this.o.hintText}\n`);
+        rl.prompt();
+      });
+      rl.prompt();
+    });
+  }
+
+  readKey(prompt: string, signal?: AbortSignal): Promise<string | null> {
+    this.o.out.write(prompt);
+    return new Promise((resolve) => {
+      if (signal?.aborted) return resolve(null);
+      const onAbort = () => { this.keyWaiter = undefined; this.o.out.write('\n'); resolve(null); };
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.keyWaiter = (k) => {
+        signal?.removeEventListener('abort', onAbort);
+        this.keyWaiter = undefined;
+        this.o.out.write((k && k >= ' ' ? k : '') + '\n');
+        resolve(k);
+      };
+    });
+  }
+
+  beginTurn(onInterrupt: (k: InterruptKind) => void): () => void {
+    const stdin = this.o.stdin;
+    this.onInterrupt = onInterrupt;
+    stdin.setRawMode?.(true);
+    stdin.resume();
+    const onData = (chunk: Buffer | string) => {
+      const s = chunk.toString();
+      if (this.keyWaiter) {
+        const w = this.keyWaiter;
+        if (s.includes('\u0003')) { w('\u0003'); this.onInterrupt?.('ctrlc'); return; }
+        w(s === '\u001b' ? '\u001b' : s[0]);
+        return;
+      }
+      if (s.includes('\u0003')) this.onInterrupt?.('ctrlc');
+      else if (s === '\u001b') this.onInterrupt?.('esc'); // 方向键等转义序列长度>1,不会误触发
+    };
+    stdin.on('data', onData);
+    return () => {
+      // 不在这里关闭 raw 模式: 紧接着 readline 会接管,避免两者之间出现「熟模式」窗口,
+      // 此时按 Ctrl+C 会由终端驱动直接发 SIGINT。最终在 close() 里还原。
+      stdin.off('data', onData);
+      this.keyWaiter = undefined;
+      this.onInterrupt = undefined;
+    };
+  }
+
+  close() { this.o.stdin.setRawMode?.(false); this.o.stdin.pause(); }
+}

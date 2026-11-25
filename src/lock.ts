@@ -162,3 +162,9 @@ export async function assertNotActiveElsewhere(sessionId: string, opts: Paramete
   const r = await checkExternalActivity(opts);
   if (r.active) throw new SessionActiveElsewhereError(sessionId, r.ageSecs ?? 0);
 }
+
+/** 该会话是否被某个存活进程持有锁(只读检测,不加锁、不回收陈旧锁) */
+export function isLockedByLiveProcess(sessionId: string): boolean {
+  const r = readLock(lockPath(sessionId));
+  return !!r && !isStale(r);
+}

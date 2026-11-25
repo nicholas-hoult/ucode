@@ -9,6 +9,7 @@ export function ucodeHome(): string {
 export const lockDir = () => path.join(ucodeHome(), 'locks');
 export const metaDir = () => path.join(ucodeHome(), 'meta');
 export const auditFile = () => path.join(ucodeHome(), 'audit.jsonl');
+export const historyFile = () => path.join(ucodeHome(), 'history');
 export const credentialsFile = () => path.join(ucodeHome(), 'credentials');
 
 /** 与原版一致的 CLAUDE_CONFIG_DIR 默认值 */

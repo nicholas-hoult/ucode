@@ -33,7 +33,7 @@ ucode logout    # 删除
 ```bash
 ucode                        # 交互模式(/exit 退出)
 ucode -p "提示"               # 非交互一次性运行
-ucode sessions               # 当前目录的会话(id、最后修改时间、首条消息前 40 字),时间倒序
+ucode sessions               # 按项目目录分组列出最近会话(相对时间、摘要、占用标记);--here 只看当前目录
 ucode -r <id>                # 续接  (--resume)
 ucode --continue             # 续接当前目录最近的会话
 ucode --fork <id>            # 分叉成新会话后继续
@@ -41,6 +41,47 @@ ucode --config-dir <dir>     # 覆盖 CLAUDE_CONFIG_DIR(默认 ~/.claude)
 ucode --allow-tools Bash,Edit -p "..."   # 非交互模式放行的工具
 ucode --active-window 30     # 「其他程序正在使用」的判定窗口秒数(默认 15;也可用 UCODE_ACTIVE_WINDOW_SECS)
 ```
+
+### 交互模式(TUI)
+
+纯终端、滚动式输出、零第三方运行时依赖(Node 内置 `readline` + ANSI)。设计取舍见 [docs/tui-design.md](docs/tui-design.md)。
+
+斜杠命令(只输入唯一前缀即可,如 `/he`;`Tab` 补全;未知命令会给相近建议):
+
+| 命令 | 作用 |
+| --- | --- |
+| `/help` | 命令与按键帮助 |
+| `/exit`(`/quit`) | 退出 |
+| `/clear` | 新开会话(旧会话保留) |
+| `/resume [id]` | 续接会话;无参数时按项目分组列出最近 30 个,输入编号或 id 前缀选择;选中其他项目的会话会把工作目录切到该会话的 cwd |
+| `/sessions` | 按项目分组列出会话 |
+| `/model [名称]` | 查看/切换模型(从下一轮起生效) |
+| `/cost` | 本会话累计与上一轮花费 |
+| `/compact` | 压缩上下文(交给 SDK 的 `/compact`;未收到压缩边界时会明确提示) |
+| `/key` | 登录状态(key 只显示末 4 位) |
+
+输入与按键:
+
+| 按键 | 行为 |
+| --- | --- |
+| 行尾 `\` + Enter | 续行;单独一行 `"""` 开始/结束多行块(块内 `/xxx` 不当作 ucode 命令) |
+| ↑ / ↓ | 历史回溯(持久化) |
+| Tab | 补全斜杠命令 |
+| Esc | 中断当前轮 |
+| Ctrl+C | 轮运行中: 中断,2 秒内再按退出(退出码 130);空闲时: 有输入则清空,空行第一次提示、2 秒内第二次退出 |
+| Ctrl+D | 空行时退出 |
+| 权限询问 `y` / `n` / `a` / `d` | 单键: 允许 / 拒绝 / 本会话总是允许 / 查看详情(Bash 显示完整命令,Edit/Write 显示 −/+ 预览);Enter、Esc、其他键均为拒绝 |
+
+- 工具调用折叠为一行 `▸ Bash(npm test)`,完成后补 `✓ 1.2s · 摘要`(失败 `✗`)。
+- TTY 下每轮结束打印页脚 `模型 · 会话前 8 位 · 本轮 $ · 累计 $ · 上下文 N%`(上下文来自 SDK `getContextUsage()`);非 TTY 只输出一行纯文本花费摘要,不出模型/上下文。
+- 权限询问等待超时(默认 300 秒,`UCODE_PERMISSION_TIMEOUT_SECS` 可改)一律按**拒绝**,绝不超时自动允许。
+- 会话列表标记: `[当前]`、`[占用中]`(另一个存活的 ucode 持有锁)、`[可能正被其他程序使用]`(JSONL 刚被他人修改)。
+
+颜色与动画: 遵守 [`NO_COLOR`](https://no-color.org)(非空即关);stdout/stderr 不是 TTY 或 `TERM=dumb` 时自动关闭颜色与 spinner。
+
+**历史与隐私**: 输入历史写在 `~/.config/ucode/history`(权限 600,每行一个 JSON 字符串,最多 1000 条,连续重复只存一条)。
+只保存你输入的提示,不保存 API key;含 `sk-ant-` 的输入一律不写入历史(兜底措施,别把 key 粘进提示里)。
+仅在 TTY 交互模式下记录,`-p` 与管道输入不写历史。历史里的提示是明文,如含敏感内容请自行删除该文件。
 
 输出: 文本增量写 stdout(便于管道),工具调用、花费、错误写 stderr。花费来自 SDK 的 `total_cost_usd`(估算值,非账单)。
 退出码: 0 成功;1 出错;2 参数错误;3 会话被占用/被其他程序使用。
@@ -67,7 +108,8 @@ ucode --active-window 30     # 「其他程序正在使用」的判定窗口秒�
 
 ```bash
 pnpm tsc --noEmit
-pnpm test          # 单元 + 端到端(本地 mock Messages SSE 服务,临时 HOME;端到端较慢,约 5~10 分钟)
+pnpm test          # 单元 + 端到端(本地 mock Messages SSE 服务,临时 HOME;端到端较慢,约 5 分钟)
+python3 scripts/tty-smoke.py   # 可选: 在伪终端里驱动 ucode,检查方向键/Tab/Esc/Ctrl+C/颜色/历史权限(假 key + mock,约 1 分钟)
 ```
 
 测试从不使用真实 key;钥匙串测试使用独立 service 名 `ucode-test` 并在结束后删除。
@@ -87,8 +129,27 @@ pnpm test          # 单元 + 端到端(本地 mock Messages SSE 服务,临时 H
 - `security -i` 通过 stdin 传 key 避免出现在 `ps` 中,但 key 在 ucode 进程内存和 SDK 子进程环境变量中是明文(SDK 需要)。
 - pid 复用可能导致陈旧锁被误判为存活(极小概率,拒绝而非误写,方向安全)。
 - `ucode login` 的验证请求默认用 `claude-haiku-4-5`,可用 `UCODE_VERIFY_MODEL` 覆盖。
-- 交互模式无历史编辑/多行输入/斜杠命令(仅 `/exit`),Ctrl+C 中断当前轮。
+- 交互输入基于 Node `readline`(Emacs 键位),没有 Vim 模式、Ctrl+R 搜索、`@` 文件引用、`!` shell 模式、轮中排队输入;轮运行期间键入的字符会被丢弃(不回显)。
+- 每轮以「流式输入」模式调用 SDK `query()`(为了 `interrupt()` 与 `getContextUsage()`);传给模型的提示若以 `/xxx` 开头,SDK 会把它当成自己的斜杠命令处理。
 - 不支持流式输入、图片、MCP 管理界面等;配置(MCP/hooks/skills)由 SDK 按 settingSources 读取。
+
+## TUI 手工验收(无需真 key,用本地 mock;**需要你亲眼确认**)
+
+```bash
+node test/mock-server.ts            # 终端 A: 打印形如 http://127.0.0.1:PORT
+# 终端 B(换成上面的端口):
+export HOME=$(mktemp -d) ANTHROPIC_API_KEY=sk-ant-fake UCODE_CREDENTIALS_BACKEND=file ANTHROPIC_BASE_URL=http://127.0.0.1:PORT
+cd $(mktemp -d) && node ~/RustProjects/ucode/bin/ucode.mjs
+```
+1. 输入 `你好` → 流式回复,末尾出现暗色页脚(模型/会话/本轮/累计/上下文%)。
+2. 输入 `/he` 按 Tab → 补全为 `/help`;输入 `/c` 回车 → 提示有多个匹配;输入 `/hlep` → 建议 `/help`。
+3. 按 ↑ → 回溯上一条;`/exit` 后重新启动,↑ 仍能回溯(历史已持久化,`ls -l $HOME/.config/ucode/history` 应为 `-rw-------`)。
+4. 输入 `TOOL:Bash 干活` → 出现权限卡片;按 `d` 看详情;按 `y`(不用回车)执行;再来一次按 Enter → 应拒绝。
+5. 输入 `SLOW 慢`,看到「慢速开始」后按 Esc → 「已中断」且回到提示符;再试 Ctrl+C;轮中 2 秒内连按两次 Ctrl+C → 退出。
+6. 空闲时输入几个字再 Ctrl+C → 清空;空行 Ctrl+C → 提示;2 秒内再按 → 退出。
+7. `/clear` 后 `/resume`,选编号切回旧会话;`ucode sessions` 看分组与相对时间。
+8. `NO_COLOR=1` 重跑 1~2 步 → 无颜色;`ucode sessions | cat` → 无颜色。
+9. 终端缩窄、tmux 内、macOS Terminal/iTerm2 各试一次(未亲眼验证过不同终端的表现)。
 
 ## 用户验收的手工步骤(需要真实 key,**未验证**)
 

@@ -86,6 +86,12 @@ export async function startMockServer(): Promise<MockServer> {
       }
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       sse(res, 'message_start', { type: 'message_start', message: { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 1 } } });
+      if (/SLOW/.test(user)) {
+        // 流式回复一半后挂起,用于测试中断(客户端断开时连接自然结束)
+        sse(res, 'content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
+        sse(res, 'content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '慢速开始' } });
+        return;
+      }
       content.forEach((b, i) => {
         if (b.type === 'text') {
           sse(res, 'content_block_start', { type: 'content_block_start', index: i, content_block: { type: 'text', text: '' } });

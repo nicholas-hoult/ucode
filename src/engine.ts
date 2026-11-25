@@ -1,63 +1,18 @@
-// 封装 SDK query() 与流式渲染。保持 SDK 默认行为,不改写任何标识/请求头。
+// 封装 SDK query()。保持 SDK 默认行为,不改写任何标识/请求头。
+// 每轮用「流式输入」模式(单条用户消息的异步迭代器): 这样 interrupt() 与 getContextUsage() 才可用。
 import { query } from '@anthropic-ai/claude-agent-sdk';
-import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { briefInput, makeCanUseTool } from './permission.ts';
+import { makeCanUseTool } from './permission.ts';
 import type { PermissionPolicy } from './permission.ts';
-import { classifyText, messageForAssistantError, redact } from './errors.ts';
+import { classifyText, redact } from './errors.ts';
+import type { Renderer } from './render.ts';
 
-export interface Out { write(s: string): unknown }
+export { Renderer } from './render.ts';
+export type { Out } from './render.ts';
 
-/** 文本到 stdout(便于管道),状态/工具信息到 stderr */
-export class Renderer {
-  private streamed = new Set<string>();
-  private midLine = false;
-  private out: Out;
-  private err: Out;
-  constructor(out: Out, err: Out) { this.out = out; this.err = err; }
-
-  notice(s: string) { this.nl(); this.err.write(s + '\n'); }
-
-  private nl() { if (this.midLine) { this.out.write('\n'); this.midLine = false; } }
-
-  handle(m: SDKMessage): { costUsd?: number; error?: string; isResult?: boolean } {
-    if (m.type === 'stream_event') {
-      const ev = m.event as any;
-      if (ev.type === 'content_block_delta' && ev.delta?.type === 'text_delta') {
-        this.out.write(ev.delta.text);
-        this.midLine = !String(ev.delta.text).endsWith('\n');
-        const id = (m as any).api_message_id ?? '';
-        this.streamed.add(id);
-      }
-      return {};
-    }
-    if (m.type === 'assistant') {
-      const id = (m as any).api_message_id ?? (m.message as any)?.id ?? '';
-      const blocks = (m.message as any)?.content ?? [];
-      for (const b of blocks) {
-        if (m.error) break; // 出错的助手消息正文是 SDK 的英文提示,统一用中文错误替代
-        if (b.type === 'text' && !this.streamed.has(id) && b.text) {
-          this.out.write(b.text + '\n');
-        } else if (b.type === 'tool_use') {
-          this.nl();
-          this.err.write(`▸ 工具 ${b.name}(${briefInput(b.input ?? {})})\n`);
-        }
-      }
-      this.nl();
-      if (m.error) return { error: messageForAssistantError(m.error) ?? `请求出错: ${m.error}` };
-      return {};
-    }
-    if (m.type === 'result') {
-      this.nl();
-      const r = m as any;
-      const costUsd: number | undefined = typeof r.total_cost_usd === 'number' ? r.total_cost_usd : undefined;
-      if (r.is_error || r.subtype !== 'success') {
-        const text = redact(String(r.result ?? (r.errors ?? []).join('; ') ?? r.subtype));
-        return { isResult: true, costUsd, error: classifyText(text) ?? (text || `运行出错(${r.subtype})`) };
-      }
-      return { isResult: true, costUsd };
-    }
-    return {};
-  }
+/** 轮运行期间可用的控制柄 */
+export interface TurnControl {
+  /** hard=false: 请求 SDK 优雅中断(失败或 3 秒仍未结束则强制 abort);hard=true: 立即 abort */
+  interrupt(hard?: boolean): void;
 }
 
 export interface TurnOptions {
@@ -73,13 +28,26 @@ export interface TurnOptions {
   renderer: Renderer;
   abort?: AbortController;
   model?: string;
+  /** 结束时读取上下文用量(会多一次本地控制请求,不产生 API 花费) */
+  wantContext?: boolean;
+  onControl?: (c: TurnControl | undefined) => void;
 }
 
 export interface TurnResult {
   /** SDK 报告的会话累计花费(含续接前的历史) */
   totalCostUsd?: number;
   error?: string;
+  /** 本轮被用户中断 */
+  interrupted?: boolean;
+  /** SDK init 消息报告的模型 */
+  model?: string;
+  /** 上下文占用百分比(0-100) */
+  contextPct?: number;
+  /** 本轮出现了 compact_boundary */
+  compacted?: boolean;
 }
+
+const INTERRUPT_GRACE_MS = 3000;
 
 export async function runTurn(o: TurnOptions): Promise<TurnResult> {
   // 只用 API key: 去掉订阅 OAuth 相关变量,避免走订阅登录
@@ -89,8 +57,16 @@ export async function runTurn(o: TurnOptions): Promise<TurnResult> {
   if (o.baseUrl) env.ANTHROPIC_BASE_URL = o.baseUrl;
   if (o.configDir) env.CLAUDE_CONFIG_DIR = o.configDir;
 
+  const abort = o.abort ?? new AbortController();
+  let closeInput!: () => void;
+  const gate = new Promise<void>((r) => { closeInput = r; });
+  async function* input() {
+    yield { type: 'user' as const, message: { role: 'user' as const, content: o.prompt }, parent_tool_use_id: null };
+    await gate; // 保持输入打开,直到本轮 result 之后才关闭
+  }
+
   const q = query({
-    prompt: o.prompt,
+    prompt: input() as any,
     options: {
       cwd: o.cwd,
       env,
@@ -99,22 +75,60 @@ export async function runTurn(o: TurnOptions): Promise<TurnResult> {
       canUseTool: makeCanUseTool(o.policy, o.sessionId, (d, tool) => {
         if (!d.allow) o.renderer.notice(`✗ 已拒绝 ${tool}: ${d.message ?? ''}`);
       }),
-      abortController: o.abort,
+      abortController: abort,
       ...(o.model ? { model: o.model } : {}),
       ...(o.isNew ? { sessionId: o.sessionId } : { resume: o.sessionId }),
     },
   });
 
   const res: TurnResult = {};
+  let interrupted = false;
+  let finished = false;
+  o.onControl?.({
+    interrupt(hard) {
+      if (finished) return;
+      interrupted = true;
+      if (hard) { abort.abort(); return; }
+      q.interrupt().catch(() => abort.abort());
+      const t = setTimeout(() => { if (!finished) abort.abort(); }, INTERRUPT_GRACE_MS);
+      t.unref?.();
+    },
+  });
+
+  o.renderer.beginTurn();
   try {
     for await (const m of q) {
       const r = o.renderer.handle(m);
       if (r.costUsd !== undefined) res.totalCostUsd = r.costUsd;
+      if (r.model) res.model = r.model;
+      if (r.compacted) res.compacted = true;
       if (r.error && !res.error) res.error = r.error;
+      if (r.isResult) {
+        if (o.wantContext && !interrupted && !res.error) {
+          try {
+            const u = await Promise.race([
+              q.getContextUsage({ detail: 'summary' }),
+              new Promise<never>((_, rej) => setTimeout(() => rej(new Error('timeout')), 3000).unref?.()),
+            ]);
+            if (typeof u.percentage === 'number') res.contextPct = u.percentage;
+          } catch { /* 页脚可以没有上下文用量 */ }
+        }
+        closeInput();
+      }
     }
   } catch (e) {
-    if (o.abort?.signal.aborted) res.error = '已中断';
-    else res.error = classifyText(String((e as Error)?.message)) ?? redact(String((e as Error)?.message ?? e));
+    if (!interrupted && !abort.signal.aborted) {
+      res.error = classifyText(String((e as Error)?.message)) ?? redact(String((e as Error)?.message ?? e));
+    }
+  } finally {
+    finished = true;
+    closeInput();
+    o.renderer.endTurn();
+    o.onControl?.(undefined);
+  }
+  if (interrupted || abort.signal.aborted) {
+    res.interrupted = true;
+    delete res.error; // 中断导致的错误结果不算错误
   }
   return res;
 }

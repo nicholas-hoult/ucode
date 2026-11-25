@@ -4,12 +4,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 import { auditFile } from './config.ts';
+import { briefInput, makeStyle, truncate } from './render.ts';
+import type { Style } from './render.ts';
+
+export { briefInput };
 
 export const READ_ONLY_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'WebFetch', 'WebSearch', 'NotebookRead', 'TodoWrite']);
 
 export type DecisionMethod =
   | 'auto-readonly' | 'allowlist' | 'user' | 'user-always' | 'session-always'
-  | 'noninteractive-deny' | 'mock' | 'abort';
+  | 'noninteractive-deny' | 'mock' | 'abort' | 'timeout';
 
 export interface PermissionRequest {
   sessionId: string;
@@ -26,18 +30,90 @@ export interface PermissionPolicy {
   decide(req: PermissionRequest, signal?: AbortSignal): Promise<PermissionDecision>;
 }
 
-export function briefInput(input: Record<string, unknown>, max = 80): string {
-  const pick = (input.command ?? input.file_path ?? input.path ?? input.pattern ?? input.url ?? input.query) as unknown;
-  const v = typeof pick === 'string' ? pick : Object.values(input).find((x) => typeof x === 'string');
-  const s = typeof v === 'string' ? v.replace(/\s+/g, ' ') : '';
-  return s.length > max ? s.slice(0, max) + '…' : s;
+// ---------- 权限询问的统一样式 ----------
+
+/** 行数: 空串 0;末尾换行不多算一行 */
+export function countLines(s: string): number {
+  if (s === '') return 0;
+  const parts = s.split('\n');
+  if (parts[parts.length - 1] === '') parts.pop();
+  return parts.length;
+}
+
+const str = (v: unknown) => (typeof v === 'string' ? v : '');
+
+export interface ToolDescription { summary: string }
+
+/** 关键入参摘要: Bash 显示命令;Edit/Write/MultiEdit 显示路径与变更行数概览 */
+export function describeToolRequest(toolName: string, input: Record<string, unknown>): ToolDescription {
+  const file = str(input.file_path) || str(input.path);
+  if (toolName === 'Bash') return { summary: truncate(str(input.command), 120) };
+  if (toolName === 'Edit') {
+    return { summary: `${file}  (+${countLines(str(input.new_string))} −${countLines(str(input.old_string))})` };
+  }
+  if (toolName === 'Write') return { summary: `${file}  (新内容 ${countLines(str(input.content))} 行)` };
+  if (toolName === 'MultiEdit' && Array.isArray(input.edits)) {
+    const edits = input.edits as Array<Record<string, unknown>>;
+    const add = edits.reduce((n, e) => n + countLines(str(e.new_string)), 0);
+    const del = edits.reduce((n, e) => n + countLines(str(e.old_string)), 0);
+    return { summary: `${file}  (${edits.length} 处修改, +${add} −${del})` };
+  }
+  return { summary: briefInput(input, 120) };
+}
+
+export const PERMISSION_PROMPT = '选择 [y/n/a/d](默认 n): ';
+
+/** 权限卡片: 工具名 + 摘要 + 统一的选项行 */
+export function formatPermissionCard(toolName: string, input: Record<string, unknown>, style: Style): string {
+  const { summary } = describeToolRequest(toolName, input);
+  return [
+    `${style.dim('┌')} ${style.yellow('权限请求')} · ${style.bold(toolName)}`,
+    `${style.dim('│')} ${summary}`,
+    `${style.dim('└')} ${style.green('[y] 允许')}  ${style.red('[n] 拒绝')}  ${style.cyan('[a] 本会话总是允许')}  ${style.dim('[d] 查看详情')}`,
+  ].join('\n');
+}
+
+const DIFF_SIDE_MAX = 12;
+function diffLines(text: string, mark: '-' | '+', style: Style): string[] {
+  const lines = text === '' ? [] : text.replace(/\n$/, '').split('\n');
+  const paint = mark === '-' ? style.red : style.green;
+  const shown = lines.slice(0, DIFF_SIDE_MAX).map((l) => paint(`${mark} ${l}`));
+  if (lines.length > DIFF_SIDE_MAX) shown.push(style.dim(`  … 省略 ${lines.length - DIFF_SIDE_MAX} 行`));
+  return shown;
+}
+
+/** 详情(d): Bash 完整命令;编辑类给出 -/+ 预览(每侧最多 12 行) */
+export function formatPermissionDetail(toolName: string, input: Record<string, unknown>, style: Style): string {
+  const file = str(input.file_path) || str(input.path);
+  const out: string[] = [];
+  if (toolName === 'Bash') {
+    out.push(str(input.command));
+    if (str(input.description)) out.push(style.dim(`说明: ${str(input.description)}`));
+  } else if (toolName === 'Edit') {
+    out.push(style.bold(file), ...diffLines(str(input.old_string), '-', style), ...diffLines(str(input.new_string), '+', style));
+  } else if (toolName === 'Write') {
+    out.push(style.bold(file), ...diffLines(str(input.content), '+', style));
+  } else if (toolName === 'MultiEdit' && Array.isArray(input.edits)) {
+    out.push(style.bold(file));
+    (input.edits as Array<Record<string, unknown>>).forEach((e, i) => {
+      out.push(style.dim(`@@ 修改 ${i + 1}`), ...diffLines(str(e.old_string), '-', style), ...diffLines(str(e.new_string), '+', style));
+    });
+  } else {
+    out.push(truncate(JSON.stringify(input) ?? '', 600));
+  }
+  return out.map((l) => `  ${l.split('\n').join('\n  ')}`).join('\n');
 }
 
 export interface TerminalPolicyOptions {
   interactive: boolean;
-  /** 读取用户回答;返回 null 表示输入已结束 */
-  ask: (prompt: string) => Promise<string | null>;
+  /** 读取用户应答;返回 null 表示输入结束/被取消(signal 中止时也应返回 null) */
+  ask: (prompt: string, signal?: AbortSignal) => Promise<string | null>;
+  /** 展示权限卡片/详情(默认不展示) */
+  show?: (text: string) => void;
+  style?: Style;
   allowTools?: string[];
+  /** 等待应答的超时(毫秒);超时按拒绝处理,0/未设置 = 不超时 */
+  timeoutMs?: number;
 }
 
 export class TerminalPermissionPolicy implements PermissionPolicy {
@@ -45,7 +121,7 @@ export class TerminalPermissionPolicy implements PermissionPolicy {
   private opts: TerminalPolicyOptions;
   constructor(opts: TerminalPolicyOptions) { this.opts = opts; }
 
-  async decide(req: PermissionRequest): Promise<PermissionDecision> {
+  async decide(req: PermissionRequest, signal?: AbortSignal): Promise<PermissionDecision> {
     const { toolName } = req;
     if (READ_ONLY_TOOLS.has(toolName)) return { allow: true, method: 'auto-readonly' };
     if (this.opts.allowTools?.includes(toolName)) return { allow: true, method: 'allowlist' };
@@ -57,11 +133,30 @@ export class TerminalPermissionPolicy implements PermissionPolicy {
         message: `非交互模式默认拒绝需要审批的工具 ${toolName};可用 --allow-tools ${toolName} 放行`,
       };
     }
-    const ans = await this.opts.ask(`\n? 允许工具 ${toolName}(${briefInput(req.input)})? [y/N/a(本会话总是)] `);
-    const a = (ans ?? '').trim().toLowerCase();
-    if (a === 'a') { this.always.add(toolName); return { allow: true, method: 'user-always' }; }
-    if (a === 'y' || a === 'yes') return { allow: true, method: 'user' };
-    return { allow: false, method: 'user', message: '用户拒绝了该操作' };
+    const style = this.opts.style ?? makeStyle(false);
+    this.opts.show?.(formatPermissionCard(toolName, req.input, style));
+    for (;;) {
+      if (signal?.aborted) return { allow: false, method: 'abort', message: '已中断,已拒绝' };
+      const ctl = new AbortController();
+      const onAbort = () => ctl.abort();
+      signal?.addEventListener('abort', onAbort, { once: true });
+      let timedOut = false;
+      const timer = this.opts.timeoutMs ? setTimeout(() => { timedOut = true; ctl.abort(); }, this.opts.timeoutMs) : undefined;
+      let ans: string | null;
+      try {
+        ans = await this.opts.ask(PERMISSION_PROMPT, ctl.signal);
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      }
+      if (signal?.aborted) return { allow: false, method: 'abort', message: '已中断,已拒绝' };
+      if (timedOut) return { allow: false, method: 'timeout', message: '等待确认超时,已拒绝' };
+      const a = (ans ?? '').trim().toLowerCase();
+      if (a === 'd') { this.opts.show?.(formatPermissionDetail(toolName, req.input, style)); continue; }
+      if (a === 'a') { this.always.add(toolName); return { allow: true, method: 'user-always' }; }
+      if (a === 'y' || a === 'yes') return { allow: true, method: 'user' };
+      return { allow: false, method: 'user', message: '用户拒绝了该操作' };
+    }
   }
 }
 
