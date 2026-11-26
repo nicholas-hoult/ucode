@@ -2,6 +2,8 @@
 // 文本增量写 stdout(便于管道);工具调用、错误、页脚写 stderr。
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { classifyText, messageForAssistantError, redact } from './errors.ts';
+import { MarkdownStream } from './markdown.ts';
+import { richToolCall, richToolResult, spinnerLabel } from './richview.ts';
 
 export interface Out { write(s: string): unknown }
 type StreamLike = { isTTY?: boolean };
@@ -29,6 +31,8 @@ export interface Style {
   green(s: string): string;
   yellow(s: string): string;
   cyan(s: string): string;
+  italic(s: string): string;
+  underline(s: string): string;
 }
 
 export function makeStyle(enabled: boolean): Style {
@@ -36,6 +40,7 @@ export function makeStyle(enabled: boolean): Style {
   return {
     bold: wrap(1, 22), dim: wrap(2, 22), red: wrap(31, 39),
     green: wrap(32, 39), yellow: wrap(33, 39), cyan: wrap(36, 39),
+    italic: wrap(3, 23), underline: wrap(4, 24),
   };
 }
 
@@ -123,19 +128,27 @@ export function plainCostLine(sessionId: string, turnCostUsd: number | undefined
 // ---------- Spinner(仅 TTY) ----------
 
 const FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+/** 交互 TTY(rich)下的 spinner 帧,与 Claude Code 的星花一致 */
+const RICH_FRAMES = ['·', '✢', '✳', '✶', '✻', '✽'];
 export class Spinner {
   private timer?: NodeJS.Timeout;
   private i = 0;
   private out: Out;
   private style: Style;
   private enabled: boolean;
-  constructor(out: Out, style: Style, enabled: boolean) { this.out = out; this.style = style; this.enabled = enabled; }
+  private rich: boolean;
+  constructor(out: Out, style: Style, enabled: boolean, rich = false) { this.out = out; this.style = style; this.enabled = enabled; this.rich = rich; }
   get active() { return this.timer !== undefined; }
-  start(label = '思考中') {
+  start(label: string | (() => string) = '思考中') {
     if (!this.enabled || this.timer) return;
-    const draw = () => this.out.write(`\r${this.style.dim(`${FRAMES[this.i++ % FRAMES.length]} ${label}…`)}`);
+    const frames = this.rich ? RICH_FRAMES : FRAMES;
+    const clear = this.rich ? '\u001b[K' : '';
+    const draw = () => {
+      const text = typeof label === 'function' ? label() : `${label}…`;
+      this.out.write(`\r${this.style.dim(`${frames[this.i++ % frames.length]} ${text}`)}${clear}`);
+    };
     draw();
-    this.timer = setInterval(draw, 90);
+    this.timer = setInterval(draw, this.rich ? 120 : 90);
     this.timer.unref?.();
   }
   stop() {
@@ -160,33 +173,125 @@ export interface RendererOptions {
   style?: Style;
   /** stderr 上是否允许 spinner 动画 */
   animate?: boolean;
+  /** 交互 TTY 的 Claude Code 风格展示(⏺/⎿、Markdown、带计时的 spinner)。关闭时输出格式保持原样 */
+  rich?: boolean;
+  /** 终端列数(rich 折行用) */
+  columns?: () => number;
 }
 
 export class Renderer {
   private streamed = new Set<string>();
   private midLine = false;
-  private tools = new Map<string, { name: string; t0: number }>();
+  private tools = new Map<string, { name: string; input: Record<string, unknown>; t0: number }>();
   private out: Out;
   private err: Out;
   readonly style: Style;
   private spinner: Spinner;
+  private rich: boolean;
+  private columns: () => number;
+  // ---- rich 模式状态 ----
+  private md?: MarkdownStream;
+  /** 屏幕上「半行预览」占的行数(光标停在最后一行末尾) */
+  private liveRows = 0;
+  private turnStart = 0;
+  private tokBase = 0;
+  private tokCur = 0;
 
   constructor(out: Out, err: Out, opts: RendererOptions = {}) {
     this.out = out;
     this.err = err;
     this.style = opts.style ?? makeStyle(false);
-    this.spinner = new Spinner(err, this.style, opts.animate ?? false);
+    this.rich = opts.rich ?? false;
+    this.columns = opts.columns ?? (() => 80);
+    this.spinner = new Spinner(err, this.style, opts.animate ?? false, this.rich);
   }
 
-  beginTurn() { this.spinner.start('思考中'); }
+  beginTurn() {
+    this.turnStart = Date.now();
+    this.tokBase = 0;
+    this.tokCur = 0;
+    this.startSpinner();
+  }
   endTurn() { this.quiet(); }
   /** 任何输出之前先停掉 spinner */
-  quiet() { this.spinner.stop(); }
+  quiet() { this.spinner.stop(); this.eraseLive(); }
 
   notice(s: string) { this.quiet(); this.nl(); this.err.write(s + '\n'); }
   errorNotice(msg: string) { this.notice(errorLine(msg, this.style)); }
 
   private nl() { if (this.midLine) { this.out.write('\n'); this.midLine = false; } }
+
+  private startSpinner() {
+    if (!this.rich) { this.spinner.start('思考中'); return; }
+    this.spinner.start(() => spinnerLabel({ label: '思考中', elapsedMs: Date.now() - this.turnStart, tokens: this.tokBase + this.tokCur }));
+  }
+
+  /** rich: 每个 ⏺ 块之前留一个空行(含第一块: 与上面的用户提示行隔开) */
+  private openBlock() {
+    this.quiet();
+    this.nl();
+    this.out.write('\n');
+  }
+
+  private newMarkdown(): MarkdownStream {
+    return new MarkdownStream({
+      style: this.style, width: () => this.columns() - 1, first: `${this.style.bold('⏺')} `, indent: '  ',
+    });
+  }
+
+  /** 擦掉半行预览,光标回到预览第一行行首 */
+  private eraseLive() {
+    if (this.liveRows === 0) return;
+    this.out.write(`\r${this.liveRows > 1 ? `\u001b[${this.liveRows - 1}A` : ''}\u001b[J`);
+    this.liveRows = 0;
+  }
+
+  private writeLines(lines: string[]) {
+    if (lines.length === 0) return;
+    this.quiet();
+    this.out.write(lines.join('\n') + '\n');
+    this.startSpinner();
+  }
+
+  /** 把正文增量喂给 Markdown 流: 整行写定,半行以预览形式实时显示(此时由文字本身代替 spinner) */
+  private pushText(text: string) {
+    const md = this.md!;
+    this.writeLines(md.push(text));
+    this.quiet();
+    const rows = md.preview();
+    if (rows.length === 0) { this.startSpinner(); return; }
+    this.out.write(rows.join('\n'));
+    this.liveRows = rows.length;
+  }
+
+  private closeText() {
+    if (!this.md) return;
+    this.quiet();
+    const rest = this.md.flush();
+    this.md = undefined;
+    this.writeLines(rest);
+  }
+
+  private handleRichStream(ev: any) {
+    if (ev?.type === 'message_start') { this.tokBase += this.tokCur; this.tokCur = 0; return; }
+    if (ev?.type === 'message_delta') {
+      const n = ev.usage?.output_tokens;
+      if (typeof n === 'number') this.tokCur = n;
+      return;
+    }
+    if (ev?.type === 'content_block_start' && ev.content_block?.type === 'text') {
+      this.closeText();
+      this.openBlock();
+      this.md = this.newMarkdown();
+      return;
+    }
+    if (ev?.type === 'content_block_delta' && ev.delta?.type === 'text_delta') {
+      if (!this.md) { this.openBlock(); this.md = this.newMarkdown(); }
+      this.pushText(String(ev.delta.text));
+      return;
+    }
+    if (ev?.type === 'content_block_stop') this.closeText();
+  }
 
   handle(m: SDKMessage): HandleResult {
     const any = m as any;
@@ -200,6 +305,11 @@ export class Renderer {
     }
     if (m.type === 'stream_event') {
       const ev = any.event;
+      if (this.rich) {
+        this.handleRichStream(ev);
+        if (ev?.type === 'content_block_delta' && ev.delta?.type === 'text_delta') this.streamed.add(any.api_message_id ?? '');
+        return {};
+      }
       if (ev?.type === 'content_block_delta' && ev.delta?.type === 'text_delta') {
         this.quiet();
         this.out.write(ev.delta.text);
@@ -211,16 +321,29 @@ export class Renderer {
     if (m.type === 'assistant') {
       const id = any.api_message_id ?? any.message?.id ?? '';
       const blocks = any.message?.content ?? [];
+      if (this.rich) this.closeText();
       for (const b of blocks) {
         if (any.error) break; // 出错的助手消息正文是 SDK 的英文提示,统一用中文错误替代
         if (b.type === 'text' && !this.streamed.has(id) && b.text) {
-          this.quiet();
-          this.out.write(b.text + '\n');
+          if (this.rich) {
+            this.openBlock();
+            const md = this.newMarkdown();
+            this.writeLines([...md.push(b.text + '\n'), ...md.flush()]);
+          } else {
+            this.quiet();
+            this.out.write(b.text + '\n');
+          }
         } else if (b.type === 'tool_use') {
-          this.quiet();
-          this.nl();
-          this.tools.set(b.id, { name: b.name, t0: Date.now() });
-          this.err.write(toolCallLine(b.name, b.input ?? {}, this.style) + '\n');
+          this.tools.set(b.id, { name: b.name, input: b.input ?? {}, t0: Date.now() });
+          if (this.rich) {
+            this.openBlock();
+            this.err.write(richToolCall(b.name, b.input ?? {}, this.style) + '\n');
+            this.startSpinner();
+          } else {
+            this.quiet();
+            this.nl();
+            this.err.write(toolCallLine(b.name, b.input ?? {}, this.style) + '\n');
+          }
         }
       }
       this.nl();
@@ -237,13 +360,19 @@ export class Renderer {
           this.tools.delete(b.tool_use_id);
           this.quiet();
           this.nl();
-          this.err.write(toolResultLine(!b.is_error, Date.now() - started.t0, summarizeToolResult(b.content), this.style) + '\n');
-          this.spinner.start('思考中');
+          if (this.rich) {
+            const lines = richToolResult({ name: started.name, input: started.input, ok: !b.is_error, content: b.content, ms: Date.now() - started.t0 }, this.style);
+            this.err.write(lines.join('\n') + '\n');
+          } else {
+            this.err.write(toolResultLine(!b.is_error, Date.now() - started.t0, summarizeToolResult(b.content), this.style) + '\n');
+          }
+          this.startSpinner();
         }
       }
       return {};
     }
     if (m.type === 'result') {
+      if (this.rich) this.closeText();
       this.quiet();
       this.nl();
       const costUsd: number | undefined = typeof any.total_cost_usd === 'number' ? any.total_cost_usd : undefined;

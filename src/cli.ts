@@ -19,6 +19,7 @@ import { readMeta, updateMeta } from './meta.ts';
 import { TerminalPermissionPolicy } from './permission.ts';
 import type { PermissionPolicy } from './permission.ts';
 import { animationEnabled, colorEnabled, errorLine, footerLine, formatCost, makeStyle, plainCostLine, Renderer } from './render.ts';
+import { welcomeBox } from './richview.ts';
 import {
   flattenGroups, formatGrouped, groupSessions, listAllSessions, listCwdSessions, marksFor, sdkMtimeProvider, shortenHome,
 } from './sessions.ts';
@@ -209,7 +210,12 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
       inter = new PipeInteraction(stdin, stderr);
     }
   }
-  const renderer = new Renderer(stdout, stderr, { style: errStyle, animate: animationEnabled(process.env, stderr) });
+  // 交互 TTY(stdout 与 stderr 都是终端)才启用 Claude Code 风格展示;管道 / -p 输出格式不变
+  const rich = tty && !!stdout.isTTY;
+  const renderer = new Renderer(stdout, stderr, {
+    style: errStyle, animate: animationEnabled(process.env, stderr), rich,
+    columns: () => (stdout as { columns?: number }).columns || 80,
+  });
   const timeoutSecs = Number(process.env.UCODE_PERMISSION_TIMEOUT_SECS ?? 300);
   const policy: PermissionPolicy = io?.policy ?? new TerminalPermissionPolicy({
     interactive,
@@ -304,6 +310,7 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
       const turnCost = a.prevTotal !== undefined ? r.totalCostUsd - a.prevTotal : undefined;
       lastTurnCost = turnCost;
       if (tty) {
+        if (rich) stderr.write('\n');
         stderr.write(footerLine({ model: lastModel, sessionId: a.id, turnCostUsd: turnCost, totalCostUsd: r.totalCostUsd, contextPct: r.contextPct }, errStyle) + '\n');
       } else {
         stderr.write(plainCostLine(a.id, turnCost, r.totalCostUsd) + '\n');
@@ -429,7 +436,16 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
       if (o.interrupted) exitCode = 130;
       stderr.write(`会话 id: ${cur.id}\n`);
     } else {
-      if (tty) say(errStyle.dim(`ucode ${VERSION} · 基于 Claude Agent SDK 构建 · 会话 ${cur.id.slice(0, 8)} · /help 查看命令 · Esc 中断`));
+      if (rich) {
+        const cols = (stdout as { columns?: number }).columns || 80;
+        say(welcomeBox([
+          `${errStyle.bold('✻ ucode')} ${errStyle.dim(VERSION)} ${errStyle.dim('· 基于 Claude Agent SDK 构建')}`,
+          '',
+          errStyle.dim(`/help 查看命令 · Esc 中断 · Ctrl+C 退出 · 行尾 \\ 换行`),
+          errStyle.dim(`目录 ${shortenHome(cur.cwd, os.homedir())} · 会话 ${cur.id.slice(0, 8)}`),
+        ], cols, errStyle).join('\n'));
+        say('');
+      } else if (tty) say(errStyle.dim(`ucode ${VERSION} · 基于 Claude Agent SDK 构建 · 会话 ${cur.id.slice(0, 8)} · /help 查看命令 · Esc 中断`));
       else say(`ucode ${VERSION} · 会话 ${cur.id} · /exit 退出`);
       for (;;) {
         const inp = await readInput();

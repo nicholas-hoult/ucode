@@ -65,7 +65,7 @@ check('权限卡片', t.wait(r'权限请求.*Bash', since=m) and t.wait(r'\[d\] 
 m2 = t.mark(); t.send('d'); 
 check('单键 d 显示详情', t.wait(r'说明: touch', since=m2))
 m2 = t.mark(); t.send('y')
-check('单键 y 允许并执行(无需回车)', t.wait(r'✓\x1b\[39m \x1b\[2m\d+', since=m2) and os.path.exists(os.path.join(base, 'proj', 'ucode-mock-touched.txt')))
+check('单键 y 允许并执行(无需回车)', t.wait(r'⎿', since=m2) and os.path.exists(os.path.join(base, 'proj', 'ucode-mock-touched.txt')))
 t.wait(r'工具已执行完毕', since=m2); t.wait(r'── .*累计', since=m2)
 m = t.mark(); t.send('SLOW 慢\r')
 check('流式输出开始', t.wait(r'慢速开始', since=m))
