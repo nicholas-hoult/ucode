@@ -6,6 +6,8 @@ import { LineEditor } from './editor.ts';
 import { shouldRecord } from './history.ts';
 import { renderBox } from './inputbox.ts';
 import { KeyParser } from './keys.ts';
+import type { Key } from './keys.ts';
+import type { MenuStep } from './permmenu.ts';
 import type { Style } from './render.ts';
 
 // ---------- 多行输入 ----------
@@ -96,6 +98,11 @@ export class InterruptTracker {
 
 export type InterruptKind = 'esc' | 'ctrlc';
 
+export interface ChoiceOptions {
+  render(sel: number): string[];
+  reduce(sel: number, key: Key): MenuStep;
+}
+
 export interface Interaction {
   /** 读一行(空闲提示符)。null = 输入结束或用户要求退出 */
   readLine(prompt: string): Promise<string | null>;
@@ -103,6 +110,11 @@ export interface Interaction {
   readPrompt(o: { continuing: boolean }): Promise<string | null>;
   /** 读一次应答(权限询问)。TTY 为单键;管道为一行。signal 中止时返回 null */
   readKey(prompt: string, signal?: AbortSignal): Promise<string | null>;
+  /**
+   * 单选菜单(仅交互 TTY 有): render(sel) 给出整块屏幕行,reduce 把按键归约成新选中项 / 最终选择。
+   * 返回选择的下标;被取消(Ctrl+C / signal 中止)返回 null。必须在 beginTurn 期间调用。
+   */
+  readChoice?(o: ChoiceOptions, signal?: AbortSignal): Promise<number | null>;
   /** 一轮开始: 监听 Esc/Ctrl+C。返回结束函数 */
   beginTurn(onInterrupt: (k: InterruptKind) => void): () => void;
   close(): void;
@@ -185,6 +197,8 @@ const BLOCK_HINT = '多行块: 单独一行 \"\"\" 结束';
 
 export class TtyInteraction implements Interaction {
   private keyWaiter?: (k: string | null) => void;
+  /** 菜单激活时接管本轮的按键(优先于 keyWaiter 与 Esc 中断) */
+  private chooser?: (chunk: string) => void;
   private onInterrupt?: (k: InterruptKind) => void;
   private o: TtyOptions;
   constructor(o: TtyOptions) { this.o = o; }
@@ -301,6 +315,46 @@ export class TtyInteraction implements Interaction {
     });
   }
 
+  readChoice(o: ChoiceOptions, signal?: AbortSignal): Promise<number | null> {
+    const { out } = this.o;
+    return new Promise((resolve) => {
+      if (signal?.aborted) return resolve(null);
+      const parser = new KeyParser();
+      let sel = 0;
+      let rows = 0;
+      let settled = false;
+      const erase = () => (rows > 0 ? `\r${rows > 1 ? `\u001b[${rows - 1}A` : ''}\u001b[J` : '');
+      const draw = () => {
+        const r = o.render(sel);
+        out.write(erase() + r.join('\n'));
+        rows = r.length;
+      };
+      const done = (v: number | null) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        this.chooser = undefined;
+        out.off?.('resize', draw);
+        out.write(`${erase()}\u001b[?25h`);
+        resolve(v);
+      };
+      const onAbort = () => done(null);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.chooser = (chunk) => {
+        if (chunk.includes('\u0003')) { done(null); this.onInterrupt?.('ctrlc'); return; }
+        for (const key of parser.feed(chunk)) {
+          const step = o.reduce(sel, key);
+          sel = step.sel;
+          if (step.pick !== undefined) return done(step.pick);
+        }
+        draw();
+      };
+      out.write('\u001b[?25l');
+      out.on?.('resize', draw);
+      draw();
+    });
+  }
+
   beginTurn(onInterrupt: (k: InterruptKind) => void): () => void {
     const stdin = this.o.stdin;
     this.onInterrupt = onInterrupt;
@@ -308,6 +362,7 @@ export class TtyInteraction implements Interaction {
     stdin.resume();
     const onData = (chunk: Buffer | string) => {
       const s = chunk.toString();
+      if (this.chooser) { this.chooser(s); return; }
       if (this.keyWaiter) {
         const w = this.keyWaiter;
         if (s.includes('\u0003')) { w('\u0003'); this.onInterrupt?.('ctrlc'); return; }
@@ -323,6 +378,7 @@ export class TtyInteraction implements Interaction {
       // 此时按 Ctrl+C 会由终端驱动直接发 SIGINT。最终在 close() 里还原。
       stdin.off('data', onData);
       this.keyWaiter = undefined;
+      this.chooser = undefined;
       this.onInterrupt = undefined;
     };
   }

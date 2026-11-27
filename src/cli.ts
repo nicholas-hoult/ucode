@@ -17,6 +17,7 @@ import { acquireLock, assertNotActiveElsewhere, SessionActiveElsewhereError, Ses
 import type { SessionLock } from './lock.ts';
 import { readMeta, updateMeta } from './meta.ts';
 import { TerminalPermissionPolicy } from './permission.ts';
+import { menuKey, permissionOptions, renderPermissionMenu } from './permmenu.ts';
 import type { PermissionPolicy } from './permission.ts';
 import { animationEnabled, colorEnabled, errorLine, footerLine, formatCost, makeStyle, plainCostLine, Renderer } from './render.ts';
 import { welcomeBox } from './richview.ts';
@@ -222,6 +223,21 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
     interactive,
     ask: (p, signal) => inter!.readKey(p, signal),
     show: (t) => { renderer.quiet(); stderr.write(t + '\n'); },
+    // 交互 TTY: 圆角框 + 编号菜单(↑↓ / 数字键 / Esc);管道输入没有菜单,走文字卡片
+    menu: inter?.readChoice
+      ? (r, signal) => {
+          renderer.quiet();
+          const cols = (stderr as { columns?: number }).columns || 80;
+          const rows = (stderr as { rows?: number }).rows || 24;
+          stderr.write('\n');
+          return inter!.readChoice!({
+            render: (sel) => renderPermissionMenu({
+              ...r, selected: sel, width: cols - 1, maxContent: Math.max(4, rows - 12), style: errStyle,
+            }),
+            reduce: (sel, key) => menuKey(sel, permissionOptions(r.toolName).length, key),
+          }, signal);
+        }
+      : undefined,
     style: errStyle,
     allowTools: v['allow-tools']?.split(',').map((x) => x.trim()).filter(Boolean),
     timeoutMs: Number.isFinite(timeoutSecs) && timeoutSecs > 0 ? timeoutSecs * 1000 : 0,

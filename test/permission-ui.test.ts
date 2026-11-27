@@ -85,3 +85,53 @@ describe('TerminalPermissionPolicy: 新交互', () => {
     expect((await p.decide(req('Bash'))).allow).toBe(false);
   });
 });
+
+describe('TerminalPermissionPolicy: 菜单模式(交互 TTY)', () => {
+  const req = (toolName: string, input: Record<string, unknown> = {}) => ({ sessionId: 's', toolName, input });
+  const withMenu = (choices: Array<number | null>, extra: Record<string, unknown> = {}) => {
+    const shown: string[] = [];
+    const asked: string[] = [];
+    const p = new TerminalPermissionPolicy({
+      interactive: true,
+      show: (t) => shown.push(t),
+      ask: async (q) => { asked.push(q); return null; },
+      menu: async () => choices.shift() ?? null,
+      ...extra,
+    });
+    return { p, shown, asked };
+  };
+  it('选 0 允许;不再打印旧的文字卡片、不走单行应答', async () => {
+    const { p, shown, asked } = withMenu([0]);
+    expect(await p.decide(req('Bash', { command: 'ls' }))).toMatchObject({ allow: true, method: 'user' });
+    expect(shown).toEqual([]);
+    expect(asked).toEqual([]);
+  });
+  it('选 1 本会话总是允许: 同一工具之后不再询问', async () => {
+    const { p } = withMenu([1]);
+    expect(await p.decide(req('Edit'))).toMatchObject({ allow: true, method: 'user-always' });
+    expect(await p.decide(req('Edit'))).toMatchObject({ allow: true, method: 'session-always' });
+    expect((await p.decide(req('Bash'))).method).not.toBe('session-always');
+  });
+  it('选 2 或取消(null)都是拒绝', async () => {
+    const { p } = withMenu([2, null]);
+    expect(await p.decide(req('Bash'))).toMatchObject({ allow: false, method: 'user' });
+    expect((await p.decide(req('Bash'))).allow).toBe(false);
+  });
+  it('超时与中断同样拒绝', async () => {
+    const hang = (_r: unknown, signal?: AbortSignal) => new Promise<number | null>((r) => signal?.addEventListener('abort', () => r(null)));
+    const t = new TerminalPermissionPolicy({ interactive: true, ask: async () => null, menu: hang, timeoutMs: 30 });
+    expect((await t.decide(req('Bash'))).message).toContain('超时');
+    const ac = new AbortController();
+    const a = new TerminalPermissionPolicy({ interactive: true, ask: async () => null, menu: hang });
+    const pending = a.decide(req('Bash'), ac.signal);
+    ac.abort();
+    expect(await pending).toMatchObject({ allow: false, method: 'abort' });
+  });
+  it('只读工具与白名单仍不弹菜单', async () => {
+    let called = 0;
+    const p = new TerminalPermissionPolicy({ interactive: true, ask: async () => null, menu: async () => { called++; return 0; }, allowTools: ['Bash'] });
+    expect((await p.decide(req('Read'))).method).toBe('auto-readonly');
+    expect((await p.decide(req('Bash'))).method).toBe('allowlist');
+    expect(called).toBe(0);
+  });
+});

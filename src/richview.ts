@@ -113,7 +113,7 @@ export function richToolResult(o: ToolOutcome, style: Style): string[] {
 
 // ---------- 欢迎框 ----------
 
-function truncateWidth(s: string, w: number): string {
+export function truncateWidth(s: string, w: number): string {
   if (displayWidth(s) <= w) return s;
   let out = '';
   for (const ch of s) {
