@@ -1,7 +1,12 @@
 // 输入层: 多行装配、Ctrl+C/Esc 语义(纯逻辑)+ 交互抽象(管道 / TTY 两种实现)。
 import readline from 'node:readline';
+import { StringDecoder } from 'node:string_decoder';
 import { completeLine } from './commands.ts';
+import { LineEditor } from './editor.ts';
 import { shouldRecord } from './history.ts';
+import { renderBox } from './inputbox.ts';
+import { KeyParser } from './keys.ts';
+import type { Style } from './render.ts';
 
 // ---------- 多行输入 ----------
 
@@ -94,6 +99,8 @@ export type InterruptKind = 'esc' | 'ctrlc';
 export interface Interaction {
   /** 读一行(空闲提示符)。null = 输入结束或用户要求退出 */
   readLine(prompt: string): Promise<string | null>;
+  /** 读一条主输入。TTY 下是带边框的输入框(返回的文本可含换行);管道下就是一行。null = 结束或退出 */
+  readPrompt(o: { continuing: boolean }): Promise<string | null>;
   /** 读一次应答(权限询问)。TTY 为单键;管道为一行。signal 中止时返回 null */
   readKey(prompt: string, signal?: AbortSignal): Promise<string | null>;
   /** 一轮开始: 监听 Esc/Ctrl+C。返回结束函数 */
@@ -155,6 +162,7 @@ export class PipeInteraction implements Interaction {
     this.reader = createLineReader(input);
   }
   readLine(prompt: string) { return this.reader.read(prompt, this.out); }
+  readPrompt(o: { continuing: boolean }) { return this.reader.read(o.continuing ? '… ' : '> ', this.out); }
   readKey(prompt: string, signal?: AbortSignal) { return this.reader.read(prompt, this.out, signal); }
   beginTurn() { return () => {}; }
   close() { this.reader.close(); }
@@ -168,7 +176,12 @@ export interface TtyOptions {
   /** 空闲时按 Ctrl+C 的决策(由 InterruptTracker 提供) */
   idleCtrlC(hasInput: boolean): CtrlCAction;
   hintText: string;
+  /** 输入框用的样式(颜色可能被关掉) */
+  style: Style;
 }
+
+const DEFAULT_HINT = '/ 命令 · ↑↓ 历史 · \\ + 回车换行 · Esc 中断 · Ctrl+C 退出';
+const BLOCK_HINT = '多行块: 单独一行 \"\"\" 结束';
 
 export class TtyInteraction implements Interaction {
   private keyWaiter?: (k: string | null) => void;
@@ -198,6 +211,78 @@ export class TtyInteraction implements Interaction {
         rl.prompt();
       });
       rl.prompt();
+    });
+  }
+
+  /** 带圆角边框的输入框: raw 模式下自己读键、自己重绘(编辑逻辑见 editor.ts / keys.ts / inputbox.ts) */
+  readPrompt(o: { continuing: boolean }): Promise<string | null> {
+    const { stdin, out, style } = this.o;
+    return new Promise((resolve) => {
+      const ed = new LineEditor({ history: [...this.o.history], complete: completeLine });
+      const parser = new KeyParser();
+      const decoder = new StringDecoder('utf8');
+      let drawnRows = 0;
+      let cursorRow = 0;
+      let transient: string | undefined;
+      let finished = false;
+
+      const width = () => Math.max(24, ((out as { columns?: number }).columns || 80) - 1);
+      const hint = () => {
+        if (transient) return transient;
+        if (ed.candidates.length) return ed.candidates.join('  ');
+        const t = ed.text;
+        if (/^\/[\w-]*$/.test(t)) {
+          const [hits] = completeLine(t);
+          if (hits.length) return hits.join('  ');
+        }
+        return o.continuing ? BLOCK_HINT : DEFAULT_HINT;
+      };
+      /** 光标回到框顶并清掉下面所有内容 */
+      const eraseBox = () => (drawnRows > 0 ? `\r${cursorRow > 0 ? `\u001b[${cursorRow}A` : ''}\u001b[J` : '');
+      const draw = () => {
+        const box = renderBox({ chars: ed.chars, cursor: ed.cursor, width: width(), style, hint: hint() });
+        const up = box.rows.length - 1 - box.cursorRow;
+        out.write(`${eraseBox()}${box.rows.join('\n')}${up > 0 ? `\u001b[${up}A` : ''}\r${box.cursorCol > 0 ? `\u001b[${box.cursorCol}C` : ''}`);
+        drawnRows = box.rows.length;
+        cursorRow = box.cursorRow;
+      };
+      const finish = (result: string | null, echo?: string) => {
+        finished = true;
+        stdin.off('data', onData);
+        out.off?.('resize', draw);
+        out.write(`${eraseBox()}\u001b[?2004l`);
+        if (echo !== undefined && echo.trim() !== '') {
+          const lines = echo.split('\n').map((l, i) => (i === 0 ? `${style.bold(style.cyan('>'))} ${l}` : `  ${l}`));
+          out.write(lines.join('\n') + '\n');
+        }
+        resolve(result);
+      };
+      const onKey = (key: ReturnType<KeyParser['feed']>[number]) => {
+        if (key.name === 'ctrl+c') {
+          const act = this.o.idleCtrlC(ed.chars.length > 0);
+          if (act === 'exit') return finish(null);
+          if (act === 'clear') ed.clear(); else transient = this.o.hintText;
+          return;
+        }
+        transient = undefined;
+        const ev = ed.handle(key);
+        if (ev.type === 'submit') finish(ev.text, ev.text);
+        else if (ev.type === 'eof') finish(null);
+      };
+      const onData = (chunk: Buffer | string) => {
+        for (const key of parser.feed(typeof chunk === 'string' ? chunk : decoder.write(chunk))) {
+          if (finished) return;
+          onKey(key);
+        }
+        if (!finished) draw();
+      };
+
+      stdin.setRawMode?.(true);
+      stdin.resume();
+      out.write('\u001b[?2004h');
+      stdin.on('data', onData);
+      out.on?.('resize', draw);
+      draw();
     });
   }
 

@@ -7,6 +7,8 @@ import os, pty, re, select, shutil, signal, stat, subprocess, sys, tempfile, tim
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAKE = 'sk-ant-api03-FAKEKEYFORTESTSONLY-abcd1234'
 fails = []
+# 输入框的提示符 `>` 单独着色,字节流里 `>` 与空格之间夹着 SGR 序列
+PROMPT = r'>(?:\x1b\[[0-9;]*m)* '
 
 
 def check(name, ok, extra=''):
@@ -49,7 +51,7 @@ class Term:
 # ---------- 场景一: 彩色 TTY ----------
 pid, fd, home, base = session()
 t = Term(pid, fd)
-check('启动横幅与提示符', t.wait(r'> ') and '基于 Claude Agent SDK 构建' in t.buf)
+check('启动横幅与提示符', t.wait(PROMPT) and '基于 Claude Agent SDK 构建' in t.buf)
 m = t.mark(); t.send('你好\r')
 check('流式回复 + 页脚(模型/会话/本轮/累计/上下文)', t.wait(r'── .*· 本轮 \$.* · 累计 \$.* · 上下文 \d+% ──', since=m), t.buf[m:][-300:])
 check('页脚/样式使用了 ANSI 颜色', bool(re.search(r'\x1b\[(1|2|3\d)m', t.buf)))
@@ -71,7 +73,7 @@ m = t.mark(); t.send('SLOW 慢\r')
 check('流式输出开始', t.wait(r'慢速开始', since=m))
 m = t.mark(); t.send('\x1b')
 check('Esc 中断当前轮', t.wait(r'已中断', since=m), t.buf[m:][-300:])
-t.wait(r'> ', since=m)
+t.wait(PROMPT, since=m)
 m = t.mark(); t.send(f'密钥 {FAKE} 不要保存\r'); t.wait(r'── .*累计', since=m)
 time.sleep(0.5)
 m = t.mark(); t.send('\x03')
@@ -92,11 +94,11 @@ shutil.rmtree(base, ignore_errors=True)
 
 # ---------- 场景二: 轮运行中 Ctrl+C 中断,2 秒内再按退出 ----------
 pid, fd, home, base = session()
-t = Term(pid, fd); t.wait(r'> ')
+t = Term(pid, fd); t.wait(PROMPT)
 m = t.mark(); t.send('SLOW 慢\r'); t.wait(r'慢速开始', since=m)
 m = t.mark(); t.send('\x03')
 check('轮中 Ctrl+C 第一次中断', t.wait(r'已中断', since=m), t.buf[m:][-200:])
-t.wait(r'> ', since=m)
+t.wait(PROMPT, since=m)
 m = t.mark(); t.send('SLOW 慢\r'); t.wait(r'慢速开始', since=m)
 t.send('\x03'); time.sleep(0.3); t.send('\x03')
 end = time.time() + 15; code = None
@@ -110,10 +112,24 @@ shutil.rmtree(base, ignore_errors=True)
 
 # ---------- 场景三: NO_COLOR ----------
 pid, fd, home, base = session(no_color=True)
-t = Term(pid, fd); t.wait(r'> ')
+t = Term(pid, fd); t.wait(PROMPT)
 m = t.mark(); t.send('你好\r'); t.wait(r'── .*累计', since=m)
 check('NO_COLOR: 无 SGR 颜色序列', not re.search(r'\x1b\[(1|2|3\d|22|39)m', t.buf), repr(t.buf[-200:]))
 t.send('/exit\r'); time.sleep(1)
+try: os.kill(pid, signal.SIGKILL)
+except OSError: pass
+shutil.rmtree(base, ignore_errors=True)
+
+# ---------- 场景四: 输入框编辑(光标移动、括号粘贴) ----------
+pid, fd, home, base = session()
+t = Term(pid, fd); t.wait(PROMPT)
+m = t.mark(); t.send('ab\x1b[DX\r')
+check('输入框: 左移后插入(aXb)', t.wait(r'「aXb」', since=m), t.buf[m:][-200:])
+t.wait(r'── .*累计', since=m); t.wait(PROMPT, since=m)
+m = t.mark(); t.send('\x1b[200~p\nq\x1b[201~'); time.sleep(0.5); t.pump(0.3)
+check('输入框: 括号粘贴的换行不会提交', not re.search(r'mock回复', t.buf[m:]), t.buf[m:][-200:])
+t.send('\r')
+check('输入框: 粘贴的多行整条提交', t.wait(r'「p', since=m) and t.wait(r'q」', since=m), t.buf[m:][-300:])
 try: os.kill(pid, signal.SIGKILL)
 except OSError: pass
 shutil.rmtree(base, ignore_errors=True)

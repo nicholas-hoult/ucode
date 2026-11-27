@@ -44,7 +44,7 @@ ucode --active-window 30     # 「其他程序正在使用」的判定窗口秒�
 
 ### 交互模式(TUI)
 
-纯终端、滚动式输出、零第三方运行时依赖(Node 内置 `readline` + ANSI)。设计取舍见 [docs/tui-design.md](docs/tui-design.md)。
+纯终端、滚动式输出、零第三方运行时依赖(Node 内置 + ANSI;输入框自己读键、自己重绘)。设计取舍见 [docs/tui-design.md](docs/tui-design.md)。
 
 斜杠命令(只输入唯一前缀即可,如 `/he`;`Tab` 补全;未知命令会给相近建议):
 
@@ -64,9 +64,12 @@ ucode --active-window 30     # 「其他程序正在使用」的判定窗口秒�
 
 | 按键 | 行为 |
 | --- | --- |
-| 行尾 `\` + Enter | 续行;单独一行 `"""` 开始/结束多行块(块内 `/xxx` 不当作 ucode 命令) |
-| ↑ / ↓ | 历史回溯(持久化) |
-| Tab | 补全斜杠命令 |
+| 行尾 `\` + Enter / Alt+Enter / Ctrl+J | 在输入框里换行;多行文本整条提交,且不当作 ucode 斜杠命令。粘贴(终端支持括号粘贴时)的多行也是整条 |
+| 单独一行 `"""` | 开始/结束多行块(兼容旧写法) |
+| ↑ / ↓ | 历史回溯(持久化);多行输入里先在行间移动 |
+| ← → / Home End / Ctrl+A E / Alt+B F | 光标移动(按字符,中文不会拆开) |
+| Ctrl+K / U / W / Delete / Alt+退格 | 删到行尾 / 删到行首 / 删前一个词 / 删光标处 / 删前一个词 |
+| Tab | 补全斜杠命令(多个候选时补到公共前缀,候选显示在输入框下面) |
 | Esc | 中断当前轮 |
 | Ctrl+C | 轮运行中: 中断,2 秒内再按退出(退出码 130);空闲时: 有输入则清空,空行第一次提示、2 秒内第二次退出 |
 | Ctrl+D | 空行时退出 |
@@ -129,7 +132,7 @@ python3 scripts/tty-smoke.py   # 可选: 在伪终端里驱动 ucode,检查方�
 - `security -i` 通过 stdin 传 key 避免出现在 `ps` 中,但 key 在 ucode 进程内存和 SDK 子进程环境变量中是明文(SDK 需要)。
 - pid 复用可能导致陈旧锁被误判为存活(极小概率,拒绝而非误写,方向安全)。
 - `ucode login` 的验证请求默认用 `claude-haiku-4-5`,可用 `UCODE_VERIFY_MODEL` 覆盖。
-- 交互输入基于 Node `readline`(Emacs 键位),没有 Vim 模式、Ctrl+R 搜索、`@` 文件引用、`!` shell 模式、轮中排队输入;轮运行期间键入的字符会被丢弃(不回显)。
+- 输入框是自写的行编辑器(Emacs 键位),没有 Vim 模式、Ctrl+R 搜索、`@` 文件引用、`!` shell 模式、轮中排队输入;轮运行期间键入的字符会被丢弃(不回显)。窗口缩放时输入框按新宽度重绘,但上方已输出的内容不会重排。`/resume` 的选择提示仍用 `readline`。
 - 每轮以「流式输入」模式调用 SDK `query()`(为了 `interrupt()` 与 `getContextUsage()`);传给模型的提示若以 `/xxx` 开头,SDK 会把它当成自己的斜杠命令处理。
 - 不支持流式输入、图片、MCP 管理界面等;配置(MCP/hooks/skills)由 SDK 按 settingSources 读取。
 

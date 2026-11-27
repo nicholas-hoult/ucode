@@ -204,6 +204,7 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
         stdin: stdin as NodeJS.ReadStream, out: stderr as unknown as NodeJS.WriteStream, history: loadHistory(historyFile()),
         idleCtrlC: (hasInput) => tracker.ctrlC({ busy: false, hasInput }),
         hintText: errStyle.dim('再按一次 Ctrl+C 退出(或输入 /exit)'),
+        style: errStyle,
       });
       inter = ttyInter;
     } else {
@@ -419,13 +420,15 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
   const asm = new MultilineAssembler();
   const readInput = async (): Promise<{ text: string; block: boolean } | null> => {
     for (;;) {
-      const prompt = asm.continuing ? errStyle.dim('… ') : errStyle.bold(errStyle.cyan('> '));
-      const line = await inter!.readLine(prompt);
+      const line = await inter!.readPrompt({ continuing: asm.continuing });
       if (line === null) {
         const rest = asm.flush();
         return rest === undefined || tty ? null : { text: rest, block: true };
       }
-      const r = asm.push(line);
+      // 输入框里手动换行(Alt+Enter / `\` + 回车 / 粘贴)得到的多行文本: 整条提交,且不当作斜杠命令
+      if (line.includes('\n') && !asm.continuing) return { text: line, block: true };
+      let r: ReturnType<MultilineAssembler['push']> = { done: false };
+      for (const l of line.split('\n')) { r = asm.push(l); if (r.done) break; }
       if (r.done) return { text: r.text, block: asm.lastWasBlock };
     }
   };
@@ -443,7 +446,7 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
           '',
           errStyle.dim(`/help 查看命令 · Esc 中断 · Ctrl+C 退出 · 行尾 \\ 换行`),
           errStyle.dim(`目录 ${shortenHome(cur.cwd, os.homedir())} · 会话 ${cur.id.slice(0, 8)}`),
-        ], cols, errStyle).join('\n'));
+        ], cols - 1, errStyle).join('\n'));
         say('');
       } else if (tty) say(errStyle.dim(`ucode ${VERSION} · 基于 Claude Agent SDK 构建 · 会话 ${cur.id.slice(0, 8)} · /help 查看命令 · Esc 中断`));
       else say(`ucode ${VERSION} · 会话 ${cur.id} · /exit 退出`);
