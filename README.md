@@ -8,8 +8,8 @@
 
 ## 背景
 
-Claude Code 把会话以 JSONL 存在本地,官方 Agent SDK 又提供了公开的列出、续接、分叉接口。ucode 用来回答一个具体问题:
-**只用 SDK 的公开 API、自带 API key,能不能得到接近 Claude Code 的终端体验,并且和它共享同一份会话?**
+Claude Code 的能力通过官方 Agent SDK 以 API 的形式开放,会话也是 SDK 能列出、续接、分叉的。ucode 就是**用这套 API 自己做的一个命令行工具**:
+自带 API key,只用 SDK 的公开接口,和 Claude Code 共享同一份会话,并把终端体验做得接近它。
 所以它刻意不做三件事:不改写 SDK 的请求标识,不接入订阅登录,不直接读写会话文件。
 
 ## 状态
