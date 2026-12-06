@@ -10,7 +10,7 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },
-  "license": "UNLICENSED",
+  "license": "MIT OR Apache-2.0",
   "private": true,
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.331"
@@ -23,5 +23,10 @@
   },
   "engines": {
     "node": ">=22.18"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nicholas-hoult/ucode.git"
+  },
+  "author": "hoult"
 }
