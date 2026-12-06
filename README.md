@@ -6,6 +6,16 @@
 > ucode 不是 Claude Code,也不冒充它:只使用官方 `@anthropic-ai/claude-agent-sdk` 的公开 API,
 > 保持 SDK 默认行为(入口标识、请求头、User-Agent 均不改写),**只支持 API key,不接入订阅 OAuth 登录**。
 
+## 背景
+
+Claude Code 把会话以 JSONL 存在本地,官方 Agent SDK 又提供了公开的列出、续接、分叉接口。ucode 用来回答一个具体问题:
+**只用 SDK 的公开 API、自带 API key,能不能得到接近 Claude Code 的终端体验,并且和它共享同一份会话?**
+所以它刻意不做三件事:不改写 SDK 的请求标识,不接入订阅登录,不直接读写会话文件。
+
+## 状态
+
+P0 原型(0.0.1)。测试使用本地 mock 的 Messages 服务,**真实 API 的表现未验证**(详见「已知限制」)。欢迎提 Issue。
+
 ## 安装
 
 要求 Node ≥ 22.18(直接运行 TypeScript 源码,无需构建),pnpm。
@@ -162,3 +172,7 @@ cd $(mktemp -d) && node ~/RustProjects/ucode/bin/ucode.mjs
 4. 回到 ucode: `ucode -r <id> -p "我们聊了什么"`,应能续接。
 5. 冲突场景: 在原版里正在对话时立即 `ucode -r <id>` → 应拒绝并提示 `--fork`。
 6. 额度/错误场景: 换一个无效 key 的 `ANTHROPIC_API_KEY=sk-ant-bad ucode -p hi` 观察提示与耗时。
+
+## 许可
+
+MIT 或 Apache-2.0 双协议,任选其一(见 `LICENSE-MIT`、`LICENSE-APACHE`)。
