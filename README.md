@@ -44,7 +44,7 @@ ucode --active-window 30     # 「其他程序正在使用」的判定窗口秒�
 
 ### 交互模式(TUI)
 
-纯终端、滚动式输出、零第三方运行时依赖(Node 内置 + ANSI;输入框自己读键、自己重绘)。设计取舍见 [docs/tui-design.md](docs/tui-design.md)。
+纯终端、滚动式输出、零第三方运行时依赖(Node 内置 + ANSI;输入框自己读键、自己重绘)。设计取舍:不用 Ink / blessed 等框架(体积大、依赖多、难自动化测试,也会破坏「文本到 stdout 便于管道」),只用 Node 内置的 `process.stdin` raw 模式与 ANSI 转义。
 
 斜杠命令(只输入唯一前缀即可,如 `/he`;`Tab` 补全;未知命令会给相近建议):
 
