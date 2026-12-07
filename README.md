@@ -16,6 +16,12 @@ Claude Code 的能力通过官方 Agent SDK 以 API 的形式开放,会话也是
 
 P0 原型(0.0.1)。测试使用本地 mock 的 Messages 服务,**真实 API 的表现未验证**(详见「已知限制」)。欢迎提 Issue。
 
+## 效果
+
+![ucode --help：命令、选项与环境变量](screenshots/help.jpg)
+
+*（截图是 `ucode --help` 的真实输出，在隔离的临时目录里运行。交互界面需要真实 API key，所以没有放。）*
+
 ## 安装
 
 要求 Node ≥ 22.18(直接运行 TypeScript 源码,无需构建),pnpm。
