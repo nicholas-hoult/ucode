@@ -9,9 +9,12 @@ import type { Key } from './keys.ts';
 const str = (v: unknown) => (typeof v === 'string' ? v : '');
 const lineArr = (s: string) => (s === '' ? [] : s.replace(/\n$/, '').split('\n'));
 
-/** 选项文案;下标即返回值: 0 允许 / 1 本会话总是 / 2 拒绝 */
+/** 「直接拒绝」: Esc / n 的返回值,不是菜单里的某一项,不追问说明 */
+export const QUICK_DENY = 3;
+
+/** 选项文案;下标即返回值: 0 允许 / 1 本会话总是 / 2 拒绝并追问说明(另有 QUICK_DENY = 直接拒绝) */
 export function permissionOptions(toolName: string): string[] {
-  return ['允许', `允许,本会话内不再询问 ${toolName}`, '拒绝'];
+  return ['允许', `允许,本会话内不再询问 ${toolName}`, '拒绝,并告诉 Claude 怎么改'];
 }
 
 export interface MenuInput {
@@ -76,21 +79,22 @@ export function renderPermissionMenu(i: MenuInput): string[] {
     const t = truncateWidth(l, inner);
     return `${frame('│')} ${t}${' '.repeat(Math.max(0, inner - displayWidth(t)))} ${frame('│')}`;
   });
-  return [frame(`╭${bar}╮`), ...rows, frame(`╰${bar}╯`), `  ${style.dim('↑↓ 选择 · Enter 确认 · 数字键直选 · Esc 拒绝')}`];
+  return [frame(`╭${bar}╮`), ...rows, frame(`╰${bar}╯`), `  ${style.dim('↑↓ 选择 · Enter 确认 · 数字键直选 · Esc 直接拒绝')}`];
 }
 
 export interface MenuStep { sel: number; pick?: number }
 
-/** 按键归约: 返回新的选中项,以及(若已确认)最终选择的下标。Esc 一律落在最后一项(拒绝) */
+/** 按键归约: 返回新的选中项,以及(若已确认)最终选择的下标。Esc / n 一律是 QUICK_DENY(直接拒绝,绝不是允许) */
 export function menuKey(sel: number, count: number, key: Pick<Key, 'name' | 'text'>): MenuStep {
   switch (key.name) {
     case 'up': return { sel: (sel + count - 1) % count };
     case 'down': return { sel: (sel + 1) % count };
     case 'enter': return { sel, pick: sel };
-    case 'esc': return { sel: count - 1, pick: count - 1 };
+    case 'esc': return { sel: count - 1, pick: QUICK_DENY };
     case 'char': {
       const t = (key.text ?? '').toLowerCase();
-      const n = /^[1-9]$/.test(t) ? Number(t) - 1 : t === 'y' ? 0 : t === 'a' ? 1 : t === 'n' ? count - 1 : -1;
+      if (t === 'n') return { sel: count - 1, pick: QUICK_DENY };
+      const n = /^[1-9]$/.test(t) ? Number(t) - 1 : t === 'y' ? 0 : t === 'a' ? 1 : -1;
       return n >= 0 && n < count ? { sel: n, pick: n } : { sel };
     }
     default: return { sel };

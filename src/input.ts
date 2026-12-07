@@ -6,6 +6,7 @@ import { LineEditor } from './editor.ts';
 import { shouldRecord } from './history.ts';
 import { renderBox } from './inputbox.ts';
 import { KeyParser } from './keys.ts';
+import { displayWidth } from './markdown.ts';
 import type { Key } from './keys.ts';
 import type { MenuStep } from './permmenu.ts';
 import type { Style } from './render.ts';
@@ -115,6 +116,8 @@ export interface Interaction {
    * 返回选择的下标;被取消(Ctrl+C / signal 中止)返回 null。必须在 beginTurn 期间调用。
    */
   readChoice?(o: ChoiceOptions, signal?: AbortSignal): Promise<number | null>;
+  /** 读一行说明(拒绝工具时补充原因,仅交互 TTY)。Esc / Ctrl+C / signal 中止返回 null。必须在 beginTurn 期间调用 */
+  readText?(label: string, signal?: AbortSignal): Promise<string | null>;
   /** 一轮开始: 监听 Esc/Ctrl+C。返回结束函数 */
   beginTurn(onInterrupt: (k: InterruptKind) => void): () => void;
   close(): void;
@@ -351,6 +354,41 @@ export class TtyInteraction implements Interaction {
       };
       out.write('\u001b[?25l');
       out.on?.('resize', draw);
+      draw();
+    });
+  }
+
+  readText(label: string, signal?: AbortSignal): Promise<string | null> {
+    const { out } = this.o;
+    return new Promise((resolve) => {
+      if (signal?.aborted) return resolve(null);
+      const ed = new LineEditor({ history: [], complete: (l) => [[], l] });
+      const parser = new KeyParser();
+      let settled = false;
+      const draw = () => {
+        const col = displayWidth(label + ed.chars.slice(0, ed.cursor).join(''));
+        out.write(`\r\u001b[2K${label}${ed.text}\r${col > 0 ? `\u001b[${col}C` : ''}`);
+      };
+      const done = (v: string | null) => {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener('abort', onAbort);
+        this.chooser = undefined;
+        out.write('\r\u001b[2K');
+        resolve(v);
+      };
+      const onAbort = () => done(null);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.chooser = (chunk) => {
+        if (chunk.includes('\u0003')) { done(null); this.onInterrupt?.('ctrlc'); return; }
+        for (const key of parser.feed(chunk)) {
+          if (key.name === 'newline') continue; // 单行输入: 忽略 Alt+Enter / Ctrl+J
+          const ev = ed.handle(key.name === 'paste' ? { ...key, text: (key.text ?? '').replace(/\n+/g, ' ') } : key);
+          if (ev.type === 'submit') return done(ev.text);
+          if (ev.type === 'escape' || ev.type === 'interrupt') return done(null);
+        }
+        draw();
+      };
       draw();
     });
   }

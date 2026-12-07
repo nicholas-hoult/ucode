@@ -55,13 +55,13 @@ describe('TtyInteraction.readChoice', () => {
     const b = setup();
     const pb = b.inter.readChoice!(b.opts);
     b.press('n');
-    expect(await pb).toBe(2);
+    expect(await pb).toBe(3);
   });
-  it('Esc 选最后一项(拒绝),且不触发本轮的 Esc 中断', async () => {
+  it('Esc 直接拒绝(QUICK_DENY),且不触发本轮的 Esc 中断', async () => {
     const s = setup();
     const p = s.inter.readChoice!(s.opts);
     s.press('\u001b');
-    expect(await p).toBe(2);
+    expect(await p).toBe(3);
     expect(s.interrupts).toEqual([]);
     s.end();
   });
@@ -90,5 +90,49 @@ describe('TtyInteraction.readChoice', () => {
     s.press('\u001b');
     expect(s.interrupts).toEqual(['esc']);
     s.end();
+  });
+});
+
+describe('TtyInteraction.readText(拒绝时的说明输入)', () => {
+  it('输入文字 + Enter 返回文本;一行内重绘,结束后擦掉', async () => {
+    const s = setup();
+    const p = s.inter.readText!('说明> ');
+    s.press('别删');
+    s.press('测试');
+    s.press('\r');
+    expect(await p).toBe('别删测试');
+    expect(s.all()).toContain('说明> 别删测试');
+    s.end();
+  });
+  it('Esc 取消返回 null;空内容 Enter 返回空串', async () => {
+    const a = setup();
+    const pa = a.inter.readText!('说明> ');
+    a.press('\u001b');
+    expect(await pa).toBeNull();
+    const b = setup();
+    const pb = b.inter.readText!('说明> ');
+    b.press('\r');
+    expect(await pb).toBe('');
+  });
+  it('Ctrl+C 返回 null 并上报中断;signal 中止返回 null', async () => {
+    const a = setup();
+    const pa = a.inter.readText!('说明> ');
+    a.press('\u0003');
+    expect(await pa).toBeNull();
+    expect(a.interrupts).toEqual(['ctrlc']);
+    const b = setup();
+    const ac = new AbortController();
+    const pb = b.inter.readText!('说明> ', ac.signal);
+    ac.abort();
+    expect(await pb).toBeNull();
+  });
+  it('中文光标按显示宽度回到行尾', async () => {
+    const s = setup();
+    const p = s.inter.readText!('说明> ');
+    s.press('你好');
+    const last = s.writes[s.writes.length - 1];
+    expect(last).toContain('\u001b[2K');
+    s.press('\r');
+    await p;
   });
 });

@@ -111,10 +111,12 @@ export interface TerminalPolicyOptions {
   /** 展示权限卡片/详情(默认不展示) */
   show?: (text: string) => void;
   /**
-   * 交互 TTY 的菜单: 返回选项下标(0 允许 / 1 本会话总是 / 2 拒绝),null = 取消(含 signal 中止)。
+   * 交互 TTY 的菜单: 返回选项下标(0 允许 / 1 本会话总是 / 2 拒绝并说明 / 3 直接拒绝),null = 取消(含 signal 中止)。
    * 提供时取代文字卡片 + ask(管道输入没有菜单,仍走 ask)。
    */
   menu?: (req: { toolName: string; input: Record<string, unknown> }, signal?: AbortSignal) => Promise<number | null>;
+  /** 菜单里选了「拒绝并说明」之后追问一行说明;null / 空串 = 不补充。说明会带进拒绝消息,让模型知道怎么改 */
+  reason?: (signal?: AbortSignal) => Promise<string | null>;
   style?: Style;
   allowTools?: string[];
   /** 等待应答的超时(毫秒);超时按拒绝处理,0/未设置 = 不超时 */
@@ -150,9 +152,12 @@ export class TerminalPermissionPolicy implements PermissionPolicy {
       const timer = this.opts.timeoutMs ? setTimeout(() => { timedOut = true; ctl.abort(); }, this.opts.timeoutMs) : undefined;
       let ans: string | null = null;
       let choice: number | null = null;
+      let why = '';
       try {
-        if (menu) choice = await menu({ toolName, input: req.input }, ctl.signal);
-        else ans = await this.opts.ask(PERMISSION_PROMPT, ctl.signal);
+        if (menu) {
+          choice = await menu({ toolName, input: req.input }, ctl.signal);
+          if (choice === 2 && this.opts.reason && !ctl.signal.aborted) why = ((await this.opts.reason(ctl.signal)) ?? '').trim();
+        } else ans = await this.opts.ask(PERMISSION_PROMPT, ctl.signal);
       } finally {
         clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
@@ -162,7 +167,7 @@ export class TerminalPermissionPolicy implements PermissionPolicy {
       if (menu) {
         if (choice === 0) return { allow: true, method: 'user' };
         if (choice === 1) { this.always.add(toolName); return { allow: true, method: 'user-always' }; }
-        return { allow: false, method: 'user', message: '用户拒绝了该操作' };
+        return { allow: false, method: 'user', message: why ? `用户拒绝了该操作,并说明: ${why}` : '用户拒绝了该操作' };
       }
       const a = (ans ?? '').trim().toLowerCase();
       if (a === 'd') { this.opts.show?.(formatPermissionDetail(toolName, req.input, style)); continue; }

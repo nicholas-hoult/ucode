@@ -238,6 +238,7 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
           }, signal);
         }
       : undefined,
+    reason: inter?.readText ? (signal) => inter!.readText!('  说明> ', signal) : undefined,
     style: errStyle,
     allowTools: v['allow-tools']?.split(',').map((x) => x.trim()).filter(Boolean),
     timeoutMs: Number.isFinite(timeoutSecs) && timeoutSecs > 0 ? timeoutSecs * 1000 : 0,

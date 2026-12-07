@@ -112,10 +112,26 @@ describe('TerminalPermissionPolicy: 菜单模式(交互 TTY)', () => {
     expect(await p.decide(req('Edit'))).toMatchObject({ allow: true, method: 'session-always' });
     expect((await p.decide(req('Bash'))).method).not.toBe('session-always');
   });
-  it('选 2 或取消(null)都是拒绝', async () => {
-    const { p } = withMenu([2, null]);
+  it('选 3(下标 2)拒绝并追问说明,说明带进拒绝消息让模型看到', async () => {
+    const asked: string[] = [];
+    const { p } = withMenu([2], { reason: async () => { asked.push('q'); return '改用 pnpm'; } });
+    const d = await p.decide(req('Bash'));
+    expect(d).toMatchObject({ allow: false, method: 'user' });
+    expect(d.message).toContain('改用 pnpm');
+    expect(asked).toHaveLength(1);
+  });
+  it('说明留空或按 Esc: 仍是普通拒绝', async () => {
+    const a = withMenu([2], { reason: async () => '' });
+    expect((await a.p.decide(req('Bash'))).message).toBe('用户拒绝了该操作');
+    const b = withMenu([2], { reason: async () => null });
+    expect((await b.p.decide(req('Bash'))).message).toBe('用户拒绝了该操作');
+  });
+  it('直接拒绝(QUICK_DENY 3)与取消(null)不追问说明', async () => {
+    let asked = 0;
+    const { p } = withMenu([3, null], { reason: async () => { asked++; return 'x'; } });
     expect(await p.decide(req('Bash'))).toMatchObject({ allow: false, method: 'user' });
     expect((await p.decide(req('Bash'))).allow).toBe(false);
+    expect(asked).toBe(0);
   });
   it('超时与中断同样拒绝', async () => {
     const hang = (_r: unknown, signal?: AbortSignal) => new Promise<number | null>((r) => signal?.addEventListener('abort', () => r(null)));
