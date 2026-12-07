@@ -71,3 +71,19 @@ describe('renderBox', () => {
     expect(top.cursorRow).toBe(1);
   });
 });
+
+describe('renderBox: 候选列表(@ 文件引用)', () => {
+  const base = { chars: Array.from('看 @he'), cursor: 5, width: 40, style: makeStyle(false), hint: '提示' };
+  it('有 list 时取代提示行,选中项带 ❯,光标坐标不变', () => {
+    const plain = renderBox(base);
+    const withList = renderBox({ ...base, list: { items: ['a/b.ts', 'c.md'], sel: 1 } });
+    expect(withList.rows.slice(0, plain.rows.length - 1)).toEqual(plain.rows.slice(0, -1));
+    expect(withList.rows.slice(plain.rows.length - 1)).toEqual(['    a/b.ts', '  ❯ c.md']);
+    expect(withList.cursorRow).toBe(plain.cursorRow);
+    expect(withList.cursorCol).toBe(plain.cursorCol);
+  });
+  it('列表行超宽时按显示宽度截断', () => {
+    const r = renderBox({ ...base, width: 24, list: { items: ['x'.repeat(100)], sel: 0 } });
+    for (const l of r.rows) expect(displayWidth(l)).toBeLessThanOrEqual(24);
+  });
+});

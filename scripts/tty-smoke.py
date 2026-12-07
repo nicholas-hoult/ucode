@@ -166,6 +166,22 @@ try: os.kill(pid, signal.SIGKILL)
 except OSError: pass
 shutil.rmtree(base, ignore_errors=True)
 
+# ---------- 场景六: @ 文件引用 ----------
+pid, fd, home, base = session()
+os.makedirs(os.path.join(base, 'proj', 'src')); open(os.path.join(base, 'proj', 'src', 'hello-widget.ts'), 'w').write('x')
+open(os.path.join(base, 'proj', 'README.md'), 'w').write('x')
+t = Term(pid, fd); t.wait(PROMPT)
+m = t.mark(); t.send('看 @hello')
+check('@ 候选: 出现匹配的文件', t.wait(r'❯.*src/hello-widget\.ts', since=m), t.buf[m:][-300:])
+check('@ 候选: 不匹配的文件不出现', 'README.md' not in t.buf[m:])
+m2 = t.mark(); t.send('\r'); time.sleep(0.6); t.pump(0.3)
+check('@ 候选激活时 Enter 是采用而不是提交', not re.search(r'mock回复', t.buf[m2:]) and '@src/hello-widget.ts' in t.buf[m2:], t.buf[m2:][-300:])
+m2 = t.mark(); t.send('\r')
+check('采用后再 Enter 才提交,@路径原样留在提示里', t.wait(r'「看 @src/hello-widget\.ts」', since=m2), t.buf[m2:][-300:])
+try: os.kill(pid, signal.SIGKILL)
+except OSError: pass
+shutil.rmtree(base, ignore_errors=True)
+
 mock.kill()
 print('\n失败 %d 项' % len(fails) if fails else '\n全部通过')
 sys.exit(1 if fails else 0)

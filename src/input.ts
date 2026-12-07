@@ -3,6 +3,7 @@ import readline from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { completeLine } from './commands.ts';
 import { LineEditor } from './editor.ts';
+import { AtPicker } from './filepick.ts';
 import { shouldRecord } from './history.ts';
 import { renderBox } from './inputbox.ts';
 import { KeyParser } from './keys.ts';
@@ -193,9 +194,11 @@ export interface TtyOptions {
   hintText: string;
   /** 输入框用的样式(颜色可能被关掉) */
   style: Style;
+  /** `@` 文件引用的候选来源(相对路径列表);不给就没有 @ 补全 */
+  listFiles?: () => string[];
 }
 
-const DEFAULT_HINT = '/ 命令 · ↑↓ 历史 · \\ + 回车换行 · Esc 中断 · Ctrl+C 退出';
+const DEFAULT_HINT = '/ 命令 · @ 文件 · ↑↓ 历史 · \\ + 回车换行 · Esc 中断 · Ctrl+C 退出';
 const BLOCK_HINT = '多行块: 单独一行 \"\"\" 结束';
 
 export class TtyInteraction implements Interaction {
@@ -236,6 +239,7 @@ export class TtyInteraction implements Interaction {
     const { stdin, out, style } = this.o;
     return new Promise((resolve) => {
       const ed = new LineEditor({ history: [...this.o.history], complete: completeLine });
+      const picker = new AtPicker(() => this.o.listFiles?.() ?? [], 6);
       const parser = new KeyParser();
       const decoder = new StringDecoder('utf8');
       let drawnRows = 0;
@@ -257,7 +261,10 @@ export class TtyInteraction implements Interaction {
       /** 光标回到框顶并清掉下面所有内容 */
       const eraseBox = () => (drawnRows > 0 ? `\r${cursorRow > 0 ? `\u001b[${cursorRow}A` : ''}\u001b[J` : '');
       const draw = () => {
-        const box = renderBox({ chars: ed.chars, cursor: ed.cursor, width: width(), style, hint: hint() });
+        const box = renderBox({
+          chars: ed.chars, cursor: ed.cursor, width: width(), style, hint: hint(),
+          list: picker.active ? { items: picker.items, sel: picker.sel } : undefined,
+        });
         const up = box.rows.length - 1 - box.cursorRow;
         out.write(`${eraseBox()}${box.rows.join('\n')}${up > 0 ? `\u001b[${up}A` : ''}\r${box.cursorCol > 0 ? `\u001b[${box.cursorCol}C` : ''}`);
         drawnRows = box.rows.length;
@@ -282,6 +289,11 @@ export class TtyInteraction implements Interaction {
           return;
         }
         transient = undefined;
+        const pick = picker.handle(key);
+        if (pick.consumed) {
+          if (pick.accept) ed.replaceRange(pick.accept.start, pick.accept.end, pick.accept.text);
+          return;
+        }
         const ev = ed.handle(key);
         if (ev.type === 'submit') finish(ev.text, ev.text);
         else if (ev.type === 'eof') finish(null);
@@ -291,7 +303,7 @@ export class TtyInteraction implements Interaction {
           if (finished) return;
           onKey(key);
         }
-        if (!finished) draw();
+        if (!finished) { picker.refresh(ed.chars, ed.cursor); draw(); }
       };
 
       stdin.setRawMode?.(true);

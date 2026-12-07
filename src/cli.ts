@@ -17,6 +17,7 @@ import { acquireLock, assertNotActiveElsewhere, SessionActiveElsewhereError, Ses
 import type { SessionLock } from './lock.ts';
 import { readMeta, updateMeta } from './meta.ts';
 import { TerminalPermissionPolicy } from './permission.ts';
+import { listFiles } from './filepick.ts';
 import { menuKey, permissionOptions, renderPermissionMenu } from './permmenu.ts';
 import type { PermissionPolicy } from './permission.ts';
 import { animationEnabled, colorEnabled, errorLine, footerLine, formatCost, makeStyle, plainCostLine, Renderer } from './render.ts';
@@ -199,6 +200,7 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
   const tracker = new InterruptTracker(2000);
   let inter: Interaction | undefined;
   let ttyInter: TtyInteraction | undefined;
+  let fileCache: { at: number; files: string[] } | undefined;
   if (interactive) {
     if (tty) {
       ttyInter = new TtyInteraction({
@@ -206,6 +208,11 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
         idleCtrlC: (hasInput) => tracker.ctrlC({ busy: false, hasInput }),
         hintText: errStyle.dim('再按一次 Ctrl+C 退出(或输入 /exit)'),
         style: errStyle,
+        listFiles: () => {
+          // 同一个目录短时间内重复敲 @ 不重新遍历
+          if (!fileCache || Date.now() - fileCache.at > 15_000) fileCache = { at: Date.now(), files: listFiles(cwd0) };
+          return fileCache.files;
+        },
       });
       inter = ttyInter;
     } else {

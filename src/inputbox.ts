@@ -1,6 +1,7 @@
 // 输入框布局: 文本 → 折行后的行 + 光标坐标 → 带圆角边框的屏幕行。纯函数,不碰终端。
 import { displayWidth } from './markdown.ts';
 import type { Style } from './render.ts';
+import { truncateWidth } from './richview.ts';
 
 const PROMPT = '> ';
 const CONT = '  ';
@@ -44,6 +45,8 @@ export interface BoxInput {
   hint: string;
   /** 内容区最多显示的行数,超出只显示光标附近的窗口 */
   maxRows?: number;
+  /** 候选列表(@ 文件引用): 有就取代框下面的提示行,选中项带 ❯ */
+  list?: { items: string[]; sel: number };
 }
 
 export interface Box {
@@ -71,8 +74,14 @@ export function renderBox(i: BoxInput): Box {
     const styled = r.startsWith(PROMPT) ? style.bold(style.cyan('>')) + r.slice(1) : r;
     return `${style.dim('│')} ${styled}${' '.repeat(Math.max(0, inner - displayWidth(r)))} ${style.dim('│')}`;
   });
+  const below = i.list
+    ? i.list.items.map((it, n) => {
+        const t = truncateWidth(it, Math.max(4, width - 4));
+        return n === i.list!.sel ? `  ${style.bold(style.cyan(`❯ ${t}`))}` : `    ${t}`;
+      })
+    : [`  ${style.dim(i.hint)}`];
   return {
-    rows: [style.dim(`╭${bar}╮`), ...body, style.dim(`╰${bar}╯`), `  ${style.dim(i.hint)}`],
+    rows: [style.dim(`╭${bar}╮`), ...body, style.dim(`╰${bar}╯`), ...below],
     cursorRow: 1 + (lay.cursor.row - start),
     cursorCol: 2 + lay.cursor.col,
   };

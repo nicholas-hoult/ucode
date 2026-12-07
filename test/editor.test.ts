@@ -161,3 +161,13 @@ describe('Tab 补全', () => {
     expect(ed.text).toBe('hello');
   });
 });
+
+describe('LineEditor.replaceRange(@ 候选采用)', () => {
+  it('替换一段并把光标放在新文本之后,按码点计', () => {
+    const ed = new LineEditor({ history: [], complete: () => [[], ''] });
+    for (const c of Array.from('看 @he')) ed.handle({ name: 'char', text: c });
+    ed.replaceRange(2, 5, '@src/你好.ts ');
+    expect(ed.text).toBe('看 @src/你好.ts ');
+    expect(ed.cursor).toBe(Array.from('看 @src/你好.ts ').length);
+  });
+});

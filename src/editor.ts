@@ -44,6 +44,14 @@ export class LineEditor {
 
   clear() { this.chars = []; this.cursor = 0; this.histIdx = -1; this.candidates = []; }
 
+  /** 把 [start, end) 替换成 text,光标放到新文本之后(@ 候选采用) */
+  replaceRange(start: number, end: number, text: string) {
+    const cs = Array.from(text);
+    this.chars.splice(start, end - start, ...cs);
+    this.cursor = start + cs.length;
+    this.candidates = [];
+  }
+
   private set(text: string) { this.chars = Array.from(text); this.cursor = this.chars.length; }
 
   private insert(s: string) {
