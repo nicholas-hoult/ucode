@@ -10,7 +10,8 @@ import { activeWindowSecs, assertSessionId, historyFile, UUID_RE } from './confi
 import { runTurn } from './engine.ts';
 import type { TurnControl, TurnResult } from './engine.ts';
 import { describeError } from './errors.ts';
-import { appendHistory, loadHistory, shouldRecord } from './history.ts';
+import { editInEditor } from './editfile.ts';
+import { appendHistory, loadHistoryEntries, shouldRecord } from './history.ts';
 import { InterruptTracker, MultilineAssembler, PipeInteraction, TtyInteraction, createLineReader } from './input.ts';
 import type { InterruptKind, Interaction } from './input.ts';
 import { acquireLock, assertNotActiveElsewhere, SessionActiveElsewhereError, SessionLockedError } from './lock.ts';
@@ -20,8 +21,9 @@ import { TerminalPermissionPolicy } from './permission.ts';
 import { listFiles } from './filepick.ts';
 import { menuKey, permissionOptions, renderPermissionMenu } from './permmenu.ts';
 import type { PermissionPolicy } from './permission.ts';
-import { animationEnabled, colorEnabled, errorLine, footerLine, formatCost, makeStyle, plainCostLine, Renderer } from './render.ts';
-import { welcomeBox } from './richview.ts';
+import { animationEnabled, colorEnabled, colorMode, errorLine, footerLine, formatCost, makeStyle, plainCostLine, Renderer } from './render.ts';
+import { welcomeHeader } from './richview.ts';
+import { runShell, shellContext } from './shellrun.ts';
 import {
   flattenGroups, formatGrouped, groupSessions, listAllSessions, listCwdSessions, marksFor, sdkMtimeProvider, shortenHome,
 } from './sessions.ts';
@@ -109,8 +111,10 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
   if (v['config-dir']) process.env.CLAUDE_CONFIG_DIR = v['config-dir'];
   const cwd0 = process.cwd();
   const cmd = positionals[0];
-  const errStyle = makeStyle(colorEnabled(process.env, stderr));
-  const outStyle = makeStyle(colorEnabled(process.env, stdout));
+  const errDepth = colorMode(process.env, stderr);
+  const outDepth = colorMode(process.env, stdout);
+  const errStyle = makeStyle(errDepth !== 'none', errDepth === 'none' ? '16' : errDepth);
+  const outStyle = makeStyle(outDepth !== 'none', outDepth === 'none' ? '16' : outDepth);
   const windowSecs = activeWindowSecs(v['active-window']);
 
   try {
@@ -198,16 +202,29 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
   const interactive = v.print === undefined;
   const tty = interactive && !!(stdin as any).isTTY && !!stderr.isTTY;
   const tracker = new InterruptTracker(2000);
+  let lastModel: string | undefined = v.model;
+  // 交互 TTY(stdout 与 stderr 都是终端)才启用 Claude Code 风格展示;管道 / -p 输出格式不变
+  const rich = tty && !!stdout.isTTY;
+  const renderer = new Renderer(stdout, stderr, {
+    style: errStyle, animate: animationEnabled(process.env, stderr), rich,
+    columns: () => (stdout as { columns?: number }).columns || 80,
+  });
   let inter: Interaction | undefined;
   let ttyInter: TtyInteraction | undefined;
   let fileCache: { at: number; files: string[] } | undefined;
   if (interactive) {
     if (tty) {
+      const histEntries = loadHistoryEntries(historyFile());
       ttyInter = new TtyInteraction({
-        stdin: stdin as NodeJS.ReadStream, out: stderr as unknown as NodeJS.WriteStream, history: loadHistory(historyFile()),
+        stdin: stdin as NodeJS.ReadStream, out: stderr as unknown as NodeJS.WriteStream,
+        history: histEntries.map((e) => e.text),
+        historyEntries: histEntries,
         idleCtrlC: (hasInput) => tracker.ctrlC({ busy: false, hasInput }),
         hintText: errStyle.dim('再按一次 Ctrl+C 退出(或输入 /exit)'),
         style: errStyle,
+        statusRight: () => (lastModel ? `● ${lastModel}` : '● 默认'),
+        editExternally: (text) => editInEditor(text),
+        onQueued: (text) => renderer.notice(errStyle.dim(`排队: ${text.split('\n')[0]}`)),
         listFiles: () => {
           // 同一个目录短时间内重复敲 @ 不重新遍历
           if (!fileCache || Date.now() - fileCache.at > 15_000) fileCache = { at: Date.now(), files: listFiles(cwd0) };
@@ -219,12 +236,6 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
       inter = new PipeInteraction(stdin, stderr);
     }
   }
-  // 交互 TTY(stdout 与 stderr 都是终端)才启用 Claude Code 风格展示;管道 / -p 输出格式不变
-  const rich = tty && !!stdout.isTTY;
-  const renderer = new Renderer(stdout, stderr, {
-    style: errStyle, animate: animationEnabled(process.env, stderr), rich,
-    columns: () => (stdout as { columns?: number }).columns || 80,
-  });
   const timeoutSecs = Number(process.env.UCODE_PERMISSION_TIMEOUT_SECS ?? 300);
   const policy: PermissionPolicy = io?.policy ?? new TerminalPermissionPolicy({
     interactive,
@@ -287,7 +298,6 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
   process.on('SIGINT', onSigint);
 
   let exitCode = 0;
-  let lastModel: string | undefined = v.model;
   let model: string | undefined = v.model;
   let lastTurnCost: number | undefined;
   const initMeta = (a: Active) => () => ({ sessionId: a.id, startedAt: new Date().toISOString(), source: a.source, totalCostUsd: 0, forkedFrom: a.forkedFrom });
@@ -465,21 +475,34 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
     } else {
       if (rich) {
         const cols = (stdout as { columns?: number }).columns || 80;
-        say(welcomeBox([
-          `${errStyle.bold('✻ ucode')} ${errStyle.dim(VERSION)} ${errStyle.dim('· 基于 Claude Agent SDK 构建')}`,
-          '',
-          errStyle.dim(`/help 查看命令 · Esc 中断 · Ctrl+C 退出 · 行尾 \\ 换行`),
-          errStyle.dim(`目录 ${shortenHome(cur.cwd, os.homedir())} · 会话 ${cur.id.slice(0, 8)}`),
-        ], cols - 1, errStyle).join('\n'));
+        say(welcomeHeader({
+          version: VERSION,
+          detail: `${v.model ?? '默认模型'} · 会话 ${cur.id.slice(0, 8)}`,
+          dir: shortenHome(cur.cwd, os.homedir()),
+          width: Math.max(24, cols - 1),
+          style: errStyle,
+        }).join('\n'));
         say('');
       } else if (tty) say(errStyle.dim(`ucode ${VERSION} · 基于 Claude Agent SDK 构建 · 会话 ${cur.id.slice(0, 8)} · /help 查看命令 · Esc 中断`));
       else say(`ucode ${VERSION} · 会话 ${cur.id} · /exit 退出`);
+      const pending: string[] = [];
+      const shellNotes: string[] = [];
       for (;;) {
-        const inp = await readInput();
+        const queued = pending.shift();
+        const inp = queued !== undefined ? { text: queued, block: queued.includes('\n') } : await readInput();
         if (inp === null) break;
+        if (queued !== undefined) stderr.write(`${errStyle.pick('❯')} ${queued.split('\n')[0]}\n`);
         const t = inp.text.trim();
         if (!t) continue;
         if (ttyInter && shouldRecord(inp.text, undefined)) { appendHistory(historyFile(), inp.text); ttyInter.remember(inp.text); }
+        if (!inp.block && t.startsWith('!')) {
+          const cmd = t.slice(1).trim();
+          if (!cmd) { say('用法: !命令    例如 !ls'); continue; }
+          const ran = runShell(cmd, cur.cwd);
+          say(ran.output || '(无输出)');
+          shellNotes.push(shellContext(cmd, ran.output || '(无输出)', ran.code));
+          continue;
+        }
         const slash = inp.block ? null : parseSlash(t);
         if (slash) {
           if (await runCommand(slash.name, slash.args)) break;
@@ -488,7 +511,10 @@ export async function main(argv: string[], io?: Partial<CliIO>): Promise<number>
           exitCode = 0;
           continue;
         }
-        const o = await turn(t);
+        const prompt = shellNotes.length ? `${shellNotes.join('\n\n')}\n\n${t}` : t;
+        shellNotes.length = 0;
+        const o = await turn(prompt);
+        pending.push(...(ttyInter?.drainQueue() ?? []));
         if (exitRequested) { exitCode = 130; break; }
         if (!o.ok && exitCode === 3) break; // 被其他程序占用时退出;普通错误继续循环
         exitCode = exitCode === 3 ? 3 : 0;

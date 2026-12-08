@@ -162,6 +162,19 @@ describe('Tab 补全', () => {
   });
 });
 
+describe('长粘贴折叠', () => {
+  it('三行及以下原样插入;更长的收成占位符,提交时展开成原文', () => {
+    const ed = new LineEditor({ history: [], complete: () => [[], ''] });
+    ed.handle({ name: 'paste', text: 'a\nb' });
+    expect(ed.text).toBe('a\nb');
+    const long = ['l0', 'l1', 'l2', 'l3'].join('\n');
+    ed.handle({ name: 'paste', text: long });
+    expect(ed.text).toContain('[Pasted text #1 +4 lines]');
+    expect(ed.text).not.toContain('l3');
+    expect(ed.handle({ name: 'enter' })).toEqual({ type: 'submit', text: `a\nb${long}` });
+  });
+});
+
 describe('LineEditor.replaceRange(@ 候选采用)', () => {
   it('替换一段并把光标放在新文本之后,按码点计', () => {
     const ed = new LineEditor({ history: [], complete: () => [[], ''] });

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { InterruptTracker, MultilineAssembler } from '../src/input.ts';
+import { InterruptTracker, MultilineAssembler, PromptQueue } from '../src/input.ts';
 
 describe('MultilineAssembler', () => {
   it('单行直接完成', () => {
@@ -60,5 +60,23 @@ describe('InterruptTracker(Ctrl+C 语义)', () => {
     expect(t.esc({ busy: true })).toBe('interrupt');
     expect(t.esc({ busy: false })).toBe('none');
     expect(t.ctrlC({ busy: true, now: 10 })).toBe('interrupt');
+  });
+});
+
+describe('PromptQueue', () => {
+  it('回车收成一条;没回车的草稿在取出时也算一条;退格按字符', () => {
+    const q = new PromptQueue();
+    q.addText('你');
+    q.addText('好');
+    q.backspace();
+    expect(q.commit()).toBe('你');
+    q.addText('下一');
+    expect(q.drain()).toEqual(['你', '下一']);
+    expect(q.drain()).toEqual([]);
+  });
+  it('空回车不产生条目', () => {
+    const q = new PromptQueue();
+    expect(q.commit()).toBeNull();
+    expect(q.drain()).toEqual([]);
   });
 });

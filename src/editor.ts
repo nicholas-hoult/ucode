@@ -34,6 +34,9 @@ export class LineEditor {
   cursor = 0;
   /** 最近一次 Tab 给出的候选(下一次任意按键后清空) */
   candidates: string[] = [];
+  /** 长粘贴在屏幕上收成占位符,提交时再展开成原文 */
+  private pastes: { token: string; text: string }[] = [];
+  private pasteN = 0;
   private histIdx = -1;
   private draft = '';
   private o: EditorOptions;
@@ -42,7 +45,17 @@ export class LineEditor {
 
   get text(): string { return this.chars.join(''); }
 
-  clear() { this.chars = []; this.cursor = 0; this.histIdx = -1; this.candidates = []; }
+  clear() { this.chars = []; this.cursor = 0; this.histIdx = -1; this.candidates = []; this.pastes = []; }
+
+  /** 整段替换(历史采用、外部编辑器返回)。按码点计,光标放到末尾 */
+  setText(text: string) { this.set(text); this.pastes = []; this.candidates = []; this.histIdx = -1; }
+
+  /** 提交给模型 / 写历史用的文本: 把粘贴占位符换回原文 */
+  expandedText(): string {
+    let t = this.text;
+    for (const p of this.pastes) t = t.split(p.token).join(p.text);
+    return t;
+  }
 
   /** 把 [start, end) 替换成 text,光标放到新文本之后(@ 候选采用) */
   replaceRange(start: number, end: number, text: string) {
@@ -52,7 +65,16 @@ export class LineEditor {
     this.candidates = [];
   }
 
-  private set(text: string) { this.chars = Array.from(text); this.cursor = this.chars.length; }
+  private set(text: string) { this.chars = Array.from(text); this.cursor = this.chars.length; this.pastes = []; }
+
+  /** 短粘贴原样进入编辑区;达到 4 行或 500 字时收成 `[Pasted text #N +M lines]`,提交时展开 */
+  private insertPaste(s: string) {
+    const lines = s === '' ? 0 : s.split('\n').length;
+    if (lines < 4 && s.length <= 500) { this.insert(s); return; }
+    const token = `[Pasted text #${++this.pasteN} +${lines} lines]`;
+    this.pastes.push({ token, text: s });
+    this.insert(token);
+  }
 
   private insert(s: string) {
     const cs = Array.from(s);
@@ -103,13 +125,13 @@ export class LineEditor {
     if (key.name !== 'tab') this.candidates = [];
     switch (key.name) {
       case 'char': this.insert(key.text ?? ''); return NONE;
-      case 'paste': this.insert(sanitizePaste(key.text ?? '')); return NONE;
+      case 'paste': this.insertPaste(sanitizePaste(key.text ?? '')); return NONE;
       case 'newline': this.insert('\n'); return NONE;
       case 'enter': {
         let n = 0;
         for (let j = this.cursor - 1; j >= 0 && this.chars[j] === '\\'; j--) n++;
         if (n % 2 === 1) { this.chars[this.cursor - 1] = '\n'; return NONE; } // 行尾 `\` + Enter = 换行
-        return { type: 'submit', text: this.text };
+        return { type: 'submit', text: this.expandedText() };
       }
       case 'backspace':
         if (this.cursor > 0) this.chars.splice(--this.cursor, 1);

@@ -24,6 +24,17 @@ export function animationEnabled(env: Env, stream: StreamLike): boolean {
   return !!stream.isTTY && env.TERM !== 'dumb';
 }
 
+export type ColorDepth = 'none' | '16' | '256' | 'true';
+
+/** 颜色深度: 关颜色 → none; COLORTERM=truecolor/24bit → 真彩色; TERM 含 256 → 256 色; 其余 16 色 */
+export function colorMode(env: Env, stream: StreamLike): ColorDepth {
+  if (!colorEnabled(env, stream)) return 'none';
+  const ct = (env.COLORTERM ?? '').toLowerCase();
+  if (ct === 'truecolor' || ct === '24bit') return 'true';
+  if (/256color|truecolor/i.test(env.TERM ?? '')) return '256';
+  return '16';
+}
+
 export interface Style {
   bold(s: string): string;
   dim(s: string): string;
@@ -33,14 +44,29 @@ export interface Style {
   cyan(s: string): string;
   italic(s: string): string;
   underline(s: string): string;
+  /** 横线,对标 rgb(136,136,136) */
+  rule(s: string): string;
+  /** 次要文字,对标 rgb(153,153,153) */
+  muted(s: string): string;
+  /** 选中行,对标 rgb(177,185,249) */
+  pick(s: string): string;
 }
 
-export function makeStyle(enabled: boolean): Style {
+export function makeStyle(enabled: boolean, depth: Exclude<ColorDepth, 'none'> = '16'): Style {
   const wrap = (open: number, close: number) => (s: string) => (enabled ? `\u001b[${open}m${s}\u001b[${close}m` : s);
+  const fg = (r: number, g: number, b: number, ansi16: string, ansi256: number) => (s: string) => {
+    if (!enabled) return s;
+    if (depth === 'true') return `\u001b[38;2;${r};${g};${b}m${s}\u001b[39m`;
+    if (depth === '256') return `\u001b[38;5;${ansi256}m${s}\u001b[39m`;
+    return `\u001b[${ansi16}m${s}\u001b[${ansi16 === '2' ? '22' : '39'}m`;
+  };
   return {
     bold: wrap(1, 22), dim: wrap(2, 22), red: wrap(31, 39),
     green: wrap(32, 39), yellow: wrap(33, 39), cyan: wrap(36, 39),
     italic: wrap(3, 23), underline: wrap(4, 24),
+    rule: fg(136, 136, 136, '2', 245),
+    muted: fg(153, 153, 153, '2', 248),
+    pick: fg(177, 185, 249, '36', 147),
   };
 }
 

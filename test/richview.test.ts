@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import { displayWidth } from '../src/markdown.ts';
 import {
-  diffPreview, formatTokens, richToolCall, richToolResult, spinnerLabel, welcomeBox,
+  diffPreview, formatTokens, richToolCall, richToolResult, spinnerLabel, welcomeBox, welcomeHeader,
 } from '../src/richview.ts';
 import { makeStyle, stripAnsi } from '../src/render.ts';
 
@@ -80,6 +80,18 @@ describe('richToolResult', () => {
   });
   it('耗时 ≥ 1 秒才显示', () => {
     expect(t('Bash', { command: 'x' }, true, 'hi', 2500)).toEqual(['  ⎿  hi (2.5s)']);
+  });
+});
+
+describe('welcomeHeader', () => {
+  it('三行、无边框,含版本、模型和目录', () => {
+    const lines = welcomeHeader({ version: '0.0.1', detail: '默认模型 · 会话 abcd1234', dir: '~/proj', width: 60, style: off });
+    expect(lines).toHaveLength(3);
+    expect(lines.join('\n')).not.toContain('╭');
+    expect(lines[0]).toContain('ucode 0.0.1');
+    expect(lines[1]).toContain('abcd1234');
+    expect(lines[2]).toContain('~/proj');
+    for (const l of lines) expect(displayWidth(l)).toBeLessThanOrEqual(60);
   });
 });
 

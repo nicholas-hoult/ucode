@@ -67,7 +67,7 @@ describe('listFiles', () => {
   };
   it('相对路径(正斜杠)、跳过 node_modules / 点目录 / dist / 点文件 / 含空白的文件名', () => {
     const root = mk();
-    expect(listFiles(root).sort()).toEqual(['a.ts', 'src/b.ts', 'src/deep/c.ts']);
+    expect(listFiles(root).sort()).toEqual(['a.ts', 'src/', 'src/b.ts', 'src/deep/', 'src/deep/c.ts']);
     fs.rmSync(root, { recursive: true, force: true });
   });
   it('超过上限时按层级优先(浅层文件先收)', () => {

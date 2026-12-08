@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  animationEnabled, colorEnabled, errorLine, footerLine, formatCost, formatDuration, makeStyle,
+  animationEnabled, colorEnabled, colorMode, errorLine, footerLine, formatCost, formatDuration, makeStyle,
   stripAnsi, summarizeToolResult, toolCallLine, toolResultLine, truncate,
 } from '../src/render.ts';
 
@@ -19,6 +19,19 @@ describe('颜色开关', () => {
     expect(animationEnabled({}, tty)).toBe(true);
     expect(animationEnabled({}, pipe)).toBe(false);
     expect(animationEnabled({ TERM: 'dumb' }, tty)).toBe(false);
+  });
+  it('COLORTERM=truecolor 用 rgb,否则 256 或 16', () => {
+    expect(colorMode({ COLORTERM: 'truecolor', TERM: 'xterm-256color' }, tty)).toBe('true');
+    expect(colorMode({ TERM: 'xterm-256color' }, tty)).toBe('256');
+    expect(colorMode({ TERM: 'xterm' }, tty)).toBe('16');
+    expect(colorMode({ NO_COLOR: '1', COLORTERM: 'truecolor' }, tty)).toBe('none');
+  });
+  it('真彩色横线 / 次要字 / 选中色用抓帧得到的 rgb', () => {
+    const s = makeStyle(true, 'true');
+    expect(s.rule('─')).toBe('\u001b[38;2;136;136;136m─\u001b[39m');
+    expect(s.muted('x')).toBe('\u001b[38;2;153;153;153mx\u001b[39m');
+    expect(s.pick('x')).toBe('\u001b[38;2;177;185;249mx\u001b[39m');
+    expect(makeStyle(false, 'true').rule('─')).toBe('─');
   });
   it('关闭时样式函数原样返回,开启时加 ANSI 且可剥离', () => {
     const off = makeStyle(false);

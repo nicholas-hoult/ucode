@@ -1,11 +1,13 @@
 // 输入层: 多行装配、Ctrl+C/Esc 语义(纯逻辑)+ 交互抽象(管道 / TTY 两种实现)。
 import readline from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
-import { completeLine } from './commands.ts';
+import { completeLine, slashMatches } from './commands.ts';
 import { LineEditor } from './editor.ts';
 import { AtPicker } from './filepick.ts';
+import type { HistoryEntry } from './history.ts';
 import { shouldRecord } from './history.ts';
-import { renderBox } from './inputbox.ts';
+import { matchHistory, renderHistPanel } from './histsearch.ts';
+import { renderBox, shortcutLines } from './inputbox.ts';
 import { KeyParser } from './keys.ts';
 import { displayWidth } from './markdown.ts';
 import type { Key } from './keys.ts';
@@ -124,6 +126,37 @@ export interface Interaction {
   close(): void;
 }
 
+/** 一轮运行中继续打字: 已回车的各算一条,没回车的草稿在本轮结束时也算一条。Esc 不清它 */
+export class PromptQueue {
+  private done: string[] = [];
+  draft = '';
+
+  addText(s: string) { this.draft += s; }
+
+  backspace() {
+    const cs = Array.from(this.draft);
+    cs.pop();
+    this.draft = cs.join('');
+  }
+
+  /** 回车提交当前草稿。空草稿忽略。返回刚提交的文本 */
+  commit(): string | null {
+    if (this.draft.length === 0) return null;
+    this.done.push(this.draft);
+    const t = this.draft;
+    this.draft = '';
+    return t;
+  }
+
+  drain(): string[] {
+    const out = [...this.done];
+    if (this.draft.length > 0) out.push(this.draft);
+    this.done = [];
+    this.draft = '';
+    return out;
+  }
+}
+
 type Waiter = (l: string | null) => void;
 
 /** 逐行读取 stdin(兼容管道,EOF 返回 null)。read 可通过 signal 取消 */
@@ -196,21 +229,37 @@ export interface TtyOptions {
   style: Style;
   /** `@` 文件引用的候选来源(相对路径列表);不给就没有 @ 补全 */
   listFiles?: () => string[];
+  /** 带时间的历史,Ctrl+R 用。与 history 同步,最新在前 */
+  historyEntries?: HistoryEntry[];
+  /** 输入区右上方的状态,例如模型名 */
+  statusRight?: () => string;
+  /** Ctrl+G。返回 null 表示没打开编辑器 */
+  editExternally?: (text: string) => string | null;
+  /** 运行中的输入被回车收成一条队列时通知(用来在 spinner 旁写一行) */
+  onQueued?: (text: string) => void;
 }
 
-const DEFAULT_HINT = '/ 命令 · @ 文件 · ↑↓ 历史 · \\ + 回车换行 · Esc 中断 · Ctrl+C 退出';
+const DEFAULT_HINT = '? for shortcuts';
 const BLOCK_HINT = '多行块: 单独一行 \"\"\" 结束';
 
 export class TtyInteraction implements Interaction {
   private keyWaiter?: (k: string | null) => void;
+  private queue = new PromptQueue();
   /** 菜单激活时接管本轮的按键(优先于 keyWaiter 与 Esc 中断) */
   private chooser?: (chunk: string) => void;
   private onInterrupt?: (k: InterruptKind) => void;
   private o: TtyOptions;
   constructor(o: TtyOptions) { this.o = o; }
 
-  /** 把已提交的提示加入内存历史(↑ 回溯用) */
-  remember(text: string) { if (shouldRecord(text, this.o.history[0])) this.o.history.unshift(text); }
+  /** 把已提交的提示加入内存历史(↑ 回溯、Ctrl+R 用) */
+  remember(text: string) {
+    if (!shouldRecord(text, this.o.history[0])) return;
+    this.o.history.unshift(text);
+    this.o.historyEntries?.unshift({ text, at: Date.now() });
+  }
+
+  /** 取出本轮排队的提示并清空。没排队则返回空数组 */
+  drainQueue(): string[] { return this.queue.drain(); }
 
   readLine(prompt: string): Promise<string | null> {
     return new Promise((resolve) => {
@@ -234,41 +283,61 @@ export class TtyInteraction implements Interaction {
     });
   }
 
-  /** 带圆角边框的输入框: raw 模式下自己读键、自己重绘(编辑逻辑见 editor.ts / keys.ts / inputbox.ts) */
+  /** 上下横线夹着的输入区: raw 模式下自己读键、自己重绘 */
   readPrompt(o: { continuing: boolean }): Promise<string | null> {
     const { stdin, out, style } = this.o;
     return new Promise((resolve) => {
       const ed = new LineEditor({ history: [...this.o.history], complete: completeLine });
-      const picker = new AtPicker(() => this.o.listFiles?.() ?? [], 6);
+      const picker = new AtPicker(() => this.o.listFiles?.() ?? [], 5);
       const parser = new KeyParser();
       const decoder = new StringDecoder('utf8');
       let drawnRows = 0;
       let cursorRow = 0;
       let transient: string | undefined;
       let finished = false;
+      let help = false;
+      let searching = false;
+      let hquery = '';
+      let hsel = 0;
+      let slashSel = 0;
+      let slashKey = '';
 
       const width = () => Math.max(24, ((out as { columns?: number }).columns || 80) - 1);
-      const hint = () => {
-        if (transient) return transient;
-        if (ed.candidates.length) return ed.candidates.join('  ');
-        const t = ed.text;
-        if (/^\/[\w-]*$/.test(t)) {
-          const [hits] = completeLine(t);
-          if (hits.length) return hits.join('  ');
-        }
-        return o.continuing ? BLOCK_HINT : DEFAULT_HINT;
-      };
-      /** 光标回到框顶并清掉下面所有内容 */
+      const slashRows = () => slashMatches(ed.text).map((c) => ({ label: '/' + c.name, extra: c.desc }));
+      const hint = () => transient ?? (o.continuing ? BLOCK_HINT : DEFAULT_HINT);
       const eraseBox = () => (drawnRows > 0 ? `\r${cursorRow > 0 ? `\u001b[${cursorRow}A` : ''}\u001b[J` : '');
-      const draw = () => {
-        const box = renderBox({
-          chars: ed.chars, cursor: ed.cursor, width: width(), style, hint: hint(),
-          list: picker.active ? { items: picker.items, sel: picker.sel } : undefined,
-        });
+      const paint = (box: { rows: string[]; cursorRow: number; cursorCol: number }) => {
         const up = box.rows.length - 1 - box.cursorRow;
         out.write(`${eraseBox()}${box.rows.join('\n')}${up > 0 ? `\u001b[${up}A` : ''}\r${box.cursorCol > 0 ? `\u001b[${box.cursorCol}C` : ''}`);
         drawnRows = box.rows.length;
         cursorRow = box.cursorRow;
+      };
+      const draw = () => {
+        if (searching) {
+          const panel = renderHistPanel({
+            entries: this.o.historyEntries ?? this.o.history.map((text) => ({ text })),
+            sel: hsel, query: hquery, width: width(), now: Date.now(), style,
+          });
+          hsel = panel.sel;
+          paint(panel);
+          return;
+        }
+        picker.refresh(ed.chars, ed.cursor);
+        const commands = picker.active ? [] : slashRows();
+        const key = commands.map((c) => c.label).join('\n');
+        if (key !== slashKey) { slashKey = key; slashSel = 0; }
+        if (slashSel >= commands.length) slashSel = 0;
+        const multiline = ed.text.includes('\n');
+        paint(renderBox({
+          chars: ed.chars, cursor: ed.cursor, width: width(), style, hint: hint(),
+          placeholder: ed.chars.length === 0 && !o.continuing ? 'Try "fix lint errors"' : undefined,
+          menu: picker.active
+            ? { rows: picker.items.map((label) => ({ label })), sel: picker.sel, kind: 'plus' }
+            : commands.length ? { rows: commands, sel: slashSel, kind: 'slash' } : undefined,
+          aboveNote: multiline ? 'ctrl+g to edit in $EDITOR' : undefined,
+          statusRight: !multiline && commands.length === 0 && !picker.active ? this.o.statusRight?.() : undefined,
+          shortcuts: help ? shortcutLines() : undefined,
+        }));
       };
       const finish = (result: string | null, echo?: string) => {
         finished = true;
@@ -276,26 +345,75 @@ export class TtyInteraction implements Interaction {
         out.off?.('resize', draw);
         out.write(`${eraseBox()}\u001b[?2004l`);
         if (echo !== undefined && echo.trim() !== '') {
-          const lines = echo.split('\n').map((l, i) => (i === 0 ? `${style.bold(style.cyan('>'))} ${l}` : `  ${l}`));
+          const lines = echo.split('\n').map((l, i) => (i === 0 ? `${style.pick('❯')} ${l}` : `  ${l}`));
           out.write(lines.join('\n') + '\n');
         }
         resolve(result);
       };
       const onKey = (key: ReturnType<KeyParser['feed']>[number]) => {
         if (key.name === 'ctrl+c') {
+          if (searching) { searching = false; return; }
           const act = this.o.idleCtrlC(ed.chars.length > 0);
           if (act === 'exit') return finish(null);
-          if (act === 'clear') ed.clear(); else transient = this.o.hintText;
+          if (act === 'clear') { ed.clear(); help = false; } else transient = this.o.hintText;
+          return;
+        }
+        if (key.name === 'ctrl+r') { searching = !searching; hquery = ''; hsel = 0; return; }
+        if (searching) {
+          if (key.name === 'esc') { searching = false; return; }
+          if (key.name === 'up') { hsel = Math.max(0, hsel - 1); return; }
+          if (key.name === 'down') { hsel += 1; return; }
+          if (key.name === 'backspace') { hquery = Array.from(hquery).slice(0, -1).join(''); hsel = 0; return; }
+          if (key.name === 'char') { hquery += key.text ?? ''; hsel = 0; return; }
+          if (key.name === 'enter') {
+            const entries = this.o.historyEntries ?? this.o.history.map((text) => ({ text }));
+            const hit = matchHistory(entries, hquery)[hsel];
+            if (hit) ed.setText(hit.text);
+            searching = false;
+            return;
+          }
+          return;
+        }
+        if (key.name === 'ctrl+g') {
+          stdin.setRawMode?.(false);
+          stdin.off('data', onData);
+          try {
+            const next = this.o.editExternally?.(ed.text);
+            if (typeof next === 'string') ed.setText(next);
+            else transient = '没有 $VISUAL / $EDITOR,无法打开编辑器';
+          } finally {
+            stdin.setRawMode?.(true);
+            stdin.on('data', onData);
+          }
           return;
         }
         transient = undefined;
+        if (key.name === 'char' && key.text === '?' && ed.chars.length === 0) { help = !help; return; }
+        if (help && key.name === 'esc') { help = false; return; }
+        if (help && key.name === 'char') help = false;
         const pick = picker.handle(key);
         if (pick.consumed) {
           if (pick.accept) ed.replaceRange(pick.accept.start, pick.accept.end, pick.accept.text);
           return;
         }
+        const commands = slashRows();
+        if (commands.length && (key.name === 'up' || key.name === 'down')) {
+          const n = commands.length;
+          slashSel = key.name === 'down' ? (slashSel + 1) % n : (slashSel + n - 1) % n;
+          return;
+        }
+        if (commands.length && key.name === 'tab') {
+          const label = commands[slashSel]?.label;
+          if (label) ed.setText(label);
+          return;
+        }
+        if (commands.length && key.name === 'enter' && ed.text !== commands[slashSel]?.label) {
+          const label = commands[slashSel]?.label;
+          if (label) ed.setText(label);
+          return;
+        }
         const ev = ed.handle(key);
-        if (ev.type === 'submit') finish(ev.text, ev.text);
+        if (ev.type === 'submit') finish(ev.text, ed.text);
         else if (ev.type === 'eof') finish(null);
       };
       const onData = (chunk: Buffer | string) => {
@@ -303,7 +421,7 @@ export class TtyInteraction implements Interaction {
           if (finished) return;
           onKey(key);
         }
-        if (!finished) { picker.refresh(ed.chars, ed.cursor); draw(); }
+        if (!finished) draw();
       };
 
       stdin.setRawMode?.(true);
@@ -410,6 +528,7 @@ export class TtyInteraction implements Interaction {
     this.onInterrupt = onInterrupt;
     stdin.setRawMode?.(true);
     stdin.resume();
+    const parser = new KeyParser();
     const onData = (chunk: Buffer | string) => {
       const s = chunk.toString();
       if (this.chooser) { this.chooser(s); return; }
@@ -419,8 +538,16 @@ export class TtyInteraction implements Interaction {
         w(s === '\u001b' ? '\u001b' : s[0]);
         return;
       }
-      if (s.includes('\u0003')) this.onInterrupt?.('ctrlc');
-      else if (s === '\u001b') this.onInterrupt?.('esc'); // 方向键等转义序列长度>1,不会误触发
+      for (const key of parser.feed(s)) {
+        if (key.name === 'ctrl+c') this.onInterrupt?.('ctrlc');
+        else if (key.name === 'esc') this.onInterrupt?.('esc');
+        else if (key.name === 'char' || key.name === 'paste') this.queue.addText(key.text ?? '');
+        else if (key.name === 'backspace') this.queue.backspace();
+        else if (key.name === 'enter' || key.name === 'newline') {
+          const t = this.queue.commit();
+          if (t) this.o.onQueued?.(t);
+        }
+      }
     };
     stdin.on('data', onData);
     return () => {

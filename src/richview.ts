@@ -123,6 +123,20 @@ export function truncateWidth(s: string, w: number): string {
   return out + '…';
 }
 
+/**
+ * 启动头: 三行、无边框。左边是 ucode 自己的小标记,右边是版本、模型、目录。
+ * 标记不使用 Claude Code 的图形。
+ */
+export function welcomeHeader(o: { version: string; detail: string; dir: string; width: number; style: Style }): string[] {
+  const art = [' ▄▄▄▄▄  ', ' ██ ██  ', ' ▀▀▀▀▀  '];
+  const text = [`ucode ${o.version}`, o.detail, o.dir];
+  return art.map((a, n) => {
+    const plain = a + text[n];
+    if (displayWidth(plain) > o.width) return truncateWidth(plain, o.width);
+    return n === 0 ? o.style.dim(a) + o.style.bold(text[n]) : o.style.dim(plain);
+  });
+}
+
 /** 圆角欢迎框。框宽 = 最长行 + 4,但不超过 width */
 export function welcomeBox(lines: string[], width: number, style: Style): string[] {
   const inner = Math.max(4, Math.min(width - 4, Math.max(...lines.map((l) => displayWidth(l)), 0)));

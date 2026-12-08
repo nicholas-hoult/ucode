@@ -106,6 +106,17 @@ describe('交互模式', () => {
     expect(r.stderr).toContain('已拒绝 Bash');
     expect(fs.existsSync(path.join(t.cwd, 'ucode-mock-touched.txt'))).toBe(false);
   });
+  it('! 在项目目录执行且不请求模型,下一条提示带上输出', async () => {
+    fs.writeFileSync(path.join(t.cwd, 'marker.txt'), 'm');
+    const before = mock.requests.length;
+    const r = await runCli(t, [], { input: '!ls marker.txt\n你好\n/exit\n' });
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain('marker.txt');
+    const msgs = mock.requests.slice(before).filter((q) => q.path.endsWith('/v1/messages'));
+    const bodies = msgs.map((q) => JSON.stringify(q.body));
+    expect(bodies.some((b) => b.includes('marker.txt') && b.includes('你好'))).toBe(true);
+    expect(bodies.some((b) => b.includes('!ls') && !b.includes('退出码'))).toBe(false);
+  });
   it('多行输入(反斜杠续行与三引号块);块内的 /help 不被当作命令', async () => {
     const r = await runCli(t, [], { input: '第一行 \\\n第二行\n\"\"\"\n块内第一行\n/help 不是命令\n\"\"\"\n/exit\n' });
     expect(r.code).toBe(0);

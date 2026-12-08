@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { appendHistory, isSensitive, loadHistory, shouldRecord } from '../src/history.ts';
+import { appendHistory, isSensitive, loadHistory, loadHistoryEntries, parseHistoryLine, shouldRecord } from '../src/history.ts';
 
 let dir: string; let file: string;
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ucode-hist-')); file = path.join(dir, 'sub', 'history'); });
@@ -34,6 +34,16 @@ describe('历史文件', () => {
     appendHistory(file, '正常');
     expect(fs.readFileSync(file, 'utf8')).not.toContain('sk-ant-');
     expect(loadHistory(file)).toEqual(['正常']);
+  });
+  it('旧的 JSON 字符串行仍能读,新写入带时间', () => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify('旧提示') + '\n');
+    appendHistory(file, '新提示', 1000, 1_700_000_000_000);
+    const entries = loadHistoryEntries(file);
+    expect(entries.map((e) => e.text)).toEqual(['新提示', '旧提示']);
+    expect(entries[0].at).toBe(1_700_000_000_000);
+    expect(entries[1].at).toBeUndefined();
+    expect(parseHistoryLine('{')).toBeNull();
   });
   it('连续重复只存一条;文件不存在返回空;损坏行被忽略', () => {
     expect(loadHistory(file)).toEqual([]);

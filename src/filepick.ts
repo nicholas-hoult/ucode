@@ -20,8 +20,10 @@ export function listFiles(root: string, o: { max?: number } = {}): string[] {
     for (const e of entries) {
       if (e.name.startsWith('.') || /\s/.test(e.name)) continue;
       const p = rel ? `${rel}/${e.name}` : e.name;
-      if (e.isDirectory()) { if (!SKIP_DIRS.has(e.name)) dirs.push(p); }
-      else if (e.isFile()) { out.push(p); if (out.length >= max) break; }
+      if (e.isDirectory()) {
+        if (!SKIP_DIRS.has(e.name)) { out.push(`${p}/`); dirs.push(p); }
+      } else if (e.isFile()) out.push(p);
+      if (out.length >= max) break;
     }
     queue.push(...dirs);
   }
@@ -98,7 +100,7 @@ export class AtPicker {
   private dismissedKey?: string;
   private files: () => string[];
   private limit: number;
-  constructor(files: () => string[], limit = 6) { this.files = files; this.limit = limit; }
+  constructor(files: () => string[], limit = 5) { this.files = files; this.limit = limit; }
 
   refresh(chars: string[], cursor: number): void {
     const tok = findAtToken(chars, cursor);

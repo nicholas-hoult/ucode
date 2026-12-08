@@ -55,6 +55,14 @@ export function resolveCommand(name: string): Resolved {
   return { kind: 'unknown', suggestions };
 }
 
+/** 行首 `/前缀`(还没有参数)对应的命令,最多 5 条。不是这种输入时返回空 */
+export function slashMatches(line: string, limit = 5): CommandDef[] {
+  const m = /^\/([A-Za-z][\w-]*)?$/.exec(line);
+  if (!m) return [];
+  const prefix = (m[1] ?? '').toLowerCase();
+  return COMMANDS.filter((c) => c.name.startsWith(prefix)).slice(0, limit);
+}
+
 /** readline 的 completer: 只补全行首的 /前缀(尚无参数时) */
 export function completeLine(line: string): [string[], string] {
   const m = /^\/([A-Za-z][\w-]*)?$/.exec(line);
@@ -67,14 +75,19 @@ export function helpText(): string {
   const w = Math.max(...COMMANDS.map((c) => (c.name + (c.args ? ' ' + c.args : '')).length)) + 3;
   const rows = COMMANDS.map((c) => `  /${(c.name + (c.args ? ' ' + c.args : '')).padEnd(w)}${c.desc}`);
   return [
-    '斜杠命令(可只输入唯一前缀,Tab 补全):',
+    '斜杠命令(可只输入唯一前缀;终端里 ↑↓ 选择,Tab 填入):',
     ...rows,
     '',
     '输入:',
     '  行尾 \\ 续行;单独一行 """ 开始/结束多行块;↑/↓ 历史',
     '按键:',
-    '  Esc        中断当前轮',
+    '  Esc        中断当前轮(排队的下一条提示保留)',
     '  Ctrl+C     中断当前轮;2 秒内再按一次退出(空闲时:清空输入,再按退出)',
     '  Ctrl+D     空行时退出',
+    '  Ctrl+R     搜索历史提示',
+    '  Ctrl+G     用 $VISUAL / $EDITOR 编辑当前输入',
+    '  ?          空输入时展开快捷键',
+    '  !命令      在项目目录执行 shell,输出留在终端;下一条提示会带上这段输出',
+    '  @路径      模糊引用文件,候选在输入区上方',
   ].join('\n');
 }
